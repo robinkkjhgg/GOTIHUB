@@ -1,0 +1,2320 @@
+        -- Goti Hub v1.8: colisão da bola usando o método do HitboxPro antigo (clone ancorado sem solda).
+--[[ Goti Hub | made by: ZezéBrito, Lelowetl | base: HitboxPro v8
+  Login com abas Entrar / Criar conta. Criar conta exige uma key gerada por tools/gen_keys.py:
+  a key é assinada (HMAC-SHA256), vale uma vez e define quanto tempo a conta dura.
+  Configs salvas por nome, restaurar padrão, ícone próprio.
+  Sem chamadas HTTP, webhooks ou dependências remotas: contas e keys usadas ficam em arquivos locais (writefile).
+  Xeno: funções específicas (setfflag, setfpscap, writefile) são verificadas antes do uso.
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("RunService")
+local TS = game:GetService("TweenService")
+local UIS = game:GetService("UserInputService")
+local VIM = game:GetService("VirtualInputManager")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local lp = Players.LocalPlayer
+
+local HUB_NAME = "Goti Hub"
+local HUB_CREDITS = "made by: ZezéBrito, Lelowetl"
+local HUB_ICON = "rbxassetid://83684308727341" -- Texture ID (imagem); o 121241102468955 era o ID do decal
+
+-- reinjeção: desinjeta a instância anterior (v8 ou Goti Hub) antes de subir esta
+local function getEnv()
+    local ok, e = pcall(function() return getgenv() end)
+    if ok and type(e) == "table" then return e end
+    return _G
+end
+local ENV = getEnv()
+if type(ENV.__GotiHubUnload) == "function" then pcall(ENV.__GotiHubUnload) end
+if type(ENV.__HitboxProUnload) == "function" then pcall(ENV.__HitboxProUnload) end
+for _, v in ipairs(lp.PlayerGui:GetChildren()) do
+    if v.Name == "_g" then v:Destroy() end
+end
+
+------------------------------------------------------------------ estado
+local cfg = {
+    reach = 6, reachOn = false, hbShow = true, ballCollision = true, -- colisão apenas na bola de tamanho original
+    chargeOn = false, chargeSpeed = 24, -- velocidade de caminhada (22-27)
+    netLagOn = false, netLagMs = 0, -- atraso de replicação recebido (desligado por padrão)
+    autoOn = false, autoDist = 6, hold = 0.25, interval = 0.08,
+    airOn = false, airSize = 8, airShow = false,
+    burstSize = 15, burstTime = 3,
+}
+local DEFAULT_CFG = {}
+for k, v in pairs(cfg) do DEFAULT_CFG[k] = v end
+
+local store, airStore
+local function ensureStores()
+    if not (store and store.Parent) then
+        store = workspace:FindFirstChild("_s") or Instance.new("Folder")
+        store.Name = "_s" store.Parent = workspace
+    end
+    if not (airStore and airStore.Parent) then
+        airStore = workspace:FindFirstChild("_a") or Instance.new("Folder")
+        airStore.Name = "_a" airStore.Parent = workspace
+    end
+end
+
+local alive = true
+-- conexões: persistentes (vida do script), da tela de login e do menu principal
+local conns, mainConns = {}, {}
+local curConns = conns
+local function track(c) curConns[#curConns + 1] = c return c end
+local function disconnectAll(list)
+    for _, c in ipairs(list) do pcall(function() c:Disconnect() end) end
+    table.clear(list)
+end
+
+------------------------------------------------------------------ configurações salvas
+local SAVE = "GotiHub_settings.json"
+local CFG_SAVE = "GotiHub_configs.json"
+local hasFS = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local RobloxSettings = settings -- função nativa, antes da tabela de configuração
+local settings = {
+    accent = {0, 215, 100},
+    menuKey = "RightShift", keyReach = "None", keyAuto = "None", keyAir = "None", keyBurst = "None", keyCharge = "None",
+    flags = {},
+    wallpaper = "83684308727341", -- Wallpaper 1 selecionado ao abrir
+    cardAlpha = 0, -- 100% de opacidade = 0% de transparência interna
+    deviceChoice = "Auto", -- apenas identificação personalizada; não altera a plataforma Roblox
+    netLagOn = false, netLagMs = 0, -- não persiste atraso ao reentrar
+    fpsManualTarget = 144, -- guarda o FPS manual enquanto FPS INF estiver ligado
+    opacityVersion = 2, -- permite migrar configurações antigas sem sobrescrever uma escolha nova
+}
+local DEFAULT_SETTINGS = {accent = {0, 215, 100}, menuKey = "RightShift", keyReach = "None", keyAuto = "None", keyAir = "None", keyBurst = "None", keyCharge = "None", wallpaper = "83684308727341", cardAlpha = 0, netLagOn = false, netLagMs = 0, fpsManualTarget = 144, deviceChoice = "Auto"}
+
+-- wallpapers prontos; key = Texture ID ("" = padrão, sem wallpaper)
+local WALLPAPERS = {
+    {key = "", name = "Padrão (sem wallpaper)"},
+    {key = "83684308727341", name = "Wallpaper 1"},
+    {key = "112456188293441", name = "Wallpaper 2"},
+    {key = "98716854902119", name = "Wallpaper 3"},
+    {key = "104447097615315", name = "Wallpaper 4"},
+    {key = "111259742993560", name = "Wallpaper 5"},
+    {key = "117708850349092", name = "Wallpaper 6"},
+    {key = "122265883853381", name = "Wallpaper 7"},
+    {key = "74288062548808", name = "Wallpaper 8"},
+}
+
+-- aceita "83684308727341", "rbxassetid://83684308727341" ou um link com o número; devolve só os dígitos
+local function parseTextureId(s)
+    if type(s) ~= "string" then return nil end
+    local id = s:match("(%d+)")
+    if not id or #id < 5 or #id > 20 then return nil end
+    return id
+end
+local function validWallpaper(v) return v == "" or (type(v) == "string" and parseTextureId(v) == v) end
+local function parseCardAlpha(v)
+    v = tonumber(v)
+    if not v or v ~= v then return nil end
+    return math.clamp(math.floor(v + 0.5), 0, 100)
+end
+
+local MOUSE_BINDS = {MouseButton1 = true, MouseButton2 = true, MouseButton3 = true}
+local function validKey(n)
+    if n == "None" then return true end
+    if type(n) ~= "string" then return false end
+    if MOUSE_BINDS[n] then return true end
+    local ok, value = pcall(function() return Enum.KeyCode[n] end)
+    return ok and value ~= nil and value ~= Enum.KeyCode.Unknown
+end
+
+local function readJSON(path)
+    if not hasFS then return nil end
+    local ok, data = pcall(function()
+        if isfile(path) then return HttpService:JSONDecode(readfile(path)) end
+    end)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+
+local function writeJSON(path, data)
+    if not hasFS then return false end
+    return (pcall(function() writefile(path, HttpService:JSONEncode(data)) end))
+end
+
+-- Preferência de identificação: somente nossos UIs ou servidores com integração própria.
+local DEVICE_OPTIONS = {"Auto", "PC", "Console", "Celular", "Tablet"}
+local function validDeviceChoice(value)
+    for _, option in ipairs(DEVICE_OPTIONS) do
+        if value == option then return true end
+    end
+    return false
+end
+
+local DEVICE_REMOTE_NAME = "GotiDevicePreference"
+local DEVICE_ATTRIBUTE_NAME = "GotiDeviceLabel"
+
+local function publishDeviceChoice()
+    local evt = ReplicatedStorage:FindFirstChild(DEVICE_REMOTE_NAME)
+    if not (evt and evt:IsA("RemoteEvent")) then
+        return false, "Sem integração do servidor: identificação apenas no menu"
+    end
+    local ok = pcall(function() evt:FireServer(settings.deviceChoice) end)
+    if ok then
+        return true, "Preferência enviada ao servidor do SEU jogo"
+    end
+    return false, "Não foi possível comunicar a preferência ao servidor"
+end
+
+local function loadSettings()
+    local data = readJSON(SAVE)
+    if not data then return end
+    if type(data.accent) == "table" then
+        local a, valid = {}, true
+        for k = 1, 3 do
+            local v = tonumber(data.accent[k])
+            if not v then valid = false break end
+            a[k] = math.clamp(math.floor(v), 0, 255)
+        end
+        if valid then settings.accent = a end
+    end
+    for _, k in ipairs({"menuKey", "keyReach", "keyAuto", "keyAir", "keyBurst", "keyCharge"}) do
+        if validKey(data[k]) then settings[k] = data[k] end
+    end
+    if validWallpaper(data.wallpaper) then settings.wallpaper = data.wallpaper end
+    local oldAlpha = parseCardAlpha(data.cardAlpha)
+    if oldAlpha ~= nil then
+        -- Migração: versão anterior salvava 0% como valor padrão opaco.
+        -- Troca apenas esse padrão antigo por 80%; configurações novas preservam a escolha do usuário.
+        settings.cardAlpha = (tonumber(data.opacityVersion) or 0) < 2 and oldAlpha == 0
+            and DEFAULT_SETTINGS.cardAlpha or oldAlpha
+    end
+    if validDeviceChoice(data.deviceChoice) then settings.deviceChoice = data.deviceChoice end
+    local manualFps = tonumber(data.fpsManualTarget)
+    if manualFps and manualFps >= 30 and manualFps <= 5000 then
+        settings.fpsManualTarget = math.floor(manualFps)
+    end
+    if type(data.flags) == "table" then
+        local target = tonumber(data.flags.DFIntTaskSchedulerTargetFps)
+        if target and (target == 0 or (target >= 30 and target <= 5000)) then
+            settings.flags.DFIntTaskSchedulerTargetFps = tostring(math.floor(target))
+        end
+    end
+end
+
+local function saveSettings() writeJSON(SAVE, settings) end
+loadSettings()
+-- Aparência inicial solicitada: sempre começa com 100% de opacidade e Wallpaper 1,
+-- mesmo se a versão antiga tinha salvo transparência/wallpaper diferentes.
+-- O usuário pode mudar ambos depois de abrir o menu.
+settings.cardAlpha = 0
+settings.wallpaper = "83684308727341"
+-- Limpa os valores legados: não herda MS alto nem o antigo MS INF.
+-- A escrita é repetida após carregar para remover valores antigos no arquivo JSON.
+settings.netLagOn = false
+settings.netLagMs = 0
+cfg.netLagOn = false
+cfg.netLagMs = 0
+saveSettings()
+
+------------------------------------------------------------------ cor de destaque
+local ACCENT = Color3.fromRGB(settings.accent[1], settings.accent[2], settings.accent[3])
+local accentCbs = {}
+local accentBase = 0 -- callbacks abaixo deste índice são persistentes; os acima pertencem à UI atual
+local function onAccent(fn) accentCbs[#accentCbs + 1] = fn fn() end
+local function setAccent(c)
+    ACCENT = c
+    for _, fn in ipairs(accentCbs) do pcall(fn) end
+end
+
+------------------------------------------------------------------ utilitários do jogo
+local function hrp()
+    local c = lp.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function nearest()
+    local h = hrp() if not h then return end
+    local f = workspace:FindFirstChild("Footballs") if not f then return end
+    local b, bd = nil, math.huge
+    for _, v in ipairs(f:GetChildren()) do
+        if v:IsA("BasePart") and v.Name == "Ball" then
+            local d = (h.Position - v.Position).Magnitude
+            if d < bd then bd = d b = v end
+        end
+    end
+    return b
+end
+
+------------------------------------------------------------------ Ball Reach
+local burstActive, burstToken = false, 0
+local function reachEnabled() return cfg.reachOn or burstActive end
+local function curSize() return burstActive and cfg.burstSize or cfg.reach end
+local startReach, stopReach
+do
+local bRef, bClone, qPart, sBox, hbPart, ballCollider, orig, rConn, vConn
+local function sz3() local v = curSize() return Vector3.new(v, v, v) end
+
+-- Fisica da versao antiga que funcionava (HitboxPro):
+-- 1. A Ball real ganha alcance, SEM colisao.
+-- 2. Uma COPIA invisivel da bola, ANCORADA, mantem a colisao apenas no tamanho original.
+-- 3. Copia a posicao e CollisionGroup a cada Stepped. NAO usar WeldConstraint:
+--    a solda da v1.6 mudava o comportamento fisico em relacao ao script antigo.
+local function createOriginalSizeCollider(ball)
+    local ok, collider = pcall(function() return ball:Clone() end)
+    if not ok or not collider or not collider:IsA("BasePart") then
+        if collider then pcall(function() collider:Destroy() end) end
+        return nil
+    end
+    -- Igual ao script antigo: nao duplicar scripts, joints nem efeitos da bola.
+    for _, child in ipairs(collider:GetChildren()) do
+        pcall(function() child:Destroy() end)
+    end
+    collider.Name = "BallCollisionOriginalSize"
+    collider.Anchored = true
+    collider.Size = orig.Size
+    collider.CFrame = ball.CFrame
+    collider.Transparency = 1
+    collider.CastShadow = false
+    collider.Massless = true
+    collider.CanTouch = false
+    collider.CanQuery = false
+    collider.CanCollide = cfg.ballCollision
+    collider.CollisionGroup = ball.CollisionGroup
+    pcall(function()
+        collider.CustomPhysicalProperties = PhysicalProperties.new(0.001, 0, 0, 0, 0)
+    end)
+    collider.Parent = store
+    return collider
+end
+
+local function cleanBall()
+    if sBox then pcall(function() sBox:Destroy() end) sBox = nil end
+    if hbPart then pcall(function() hbPart:Destroy() end) hbPart = nil end
+    if qPart then pcall(function() qPart:Destroy() end) qPart = nil end
+    if bClone then pcall(function() bClone:Destroy() end) bClone = nil end
+    if ballCollider then pcall(function() ballCollider:Destroy() end) ballCollider = nil end
+    if bRef and orig then
+        pcall(function()
+            bRef.CanCollide = orig.CanCollide
+            bRef.Size = orig.Size
+            bRef.Transparency = orig.Transparency
+        end)
+    end
+    bRef = nil orig = nil
+end
+
+local KEEP = {"DataModelMesh", "Decal", "Texture", "SurfaceAppearance"}
+local function setupBall(b)
+    cleanBall() ensureStores() bRef = b
+    orig = {Size = b.Size, Transparency = b.Transparency, CanCollide = b.CanCollide}
+    -- cópia visual da bola: tamanho e aparência originais, sem colisão e sem toque
+    local ok, cl = pcall(function() return b:Clone() end)
+    if ok and cl then
+        for _, c in ipairs(cl:GetChildren()) do
+            local keep = false
+            for _, k in ipairs(KEEP) do
+                if c:IsA(k) then keep = true break end
+            end
+            if not keep then pcall(function() c:Destroy() end) end
+        end
+        cl.Name = "BallVisual" cl.Anchored = true cl.CanCollide = false
+        cl.CanTouch = false cl.CanQuery = false cl.Massless = true
+        cl.Transparency = orig.Transparency cl.Size = orig.Size cl.Parent = store
+        bClone = cl
+    end
+    local q = Instance.new("Part") q.Name = "q" q.Anchored = true q.CanCollide = false
+    q.CanTouch = false q.CanQuery = true q.Transparency = 1 q.Massless = true
+    q.Size = orig.Size q.Parent = store qPart = q
+    -- contorno da hitbox: peça separada que só segue a posição da bola (não gira)
+    local hb = Instance.new("Part") hb.Name = "hb" hb.Anchored = true hb.CanCollide = false
+    hb.CanTouch = false hb.CanQuery = false hb.Massless = true hb.CastShadow = false
+    hb.Material = Enum.Material.ForceField hb.Color = ACCENT
+    hb.Shape = b:IsA("Part") and b.Shape or Enum.PartType.Block
+    hb.Size = sz3() hb.CFrame = CFrame.new(b.Position)
+    hb.Transparency = cfg.hbShow and 0.75 or 1 hb.Parent = store hbPart = hb
+    local sb = Instance.new("SelectionBox") sb.Adornee = hb
+    sb.Color3 = ACCENT sb.LineThickness = 0.07
+    sb.SurfaceTransparency = 0.8 sb.SurfaceColor3 = ACCENT
+    sb.Visible = cfg.hbShow sb.Parent = workspace.CurrentCamera sBox = sb
+    -- Usa a copia invisivel ANCORADA do HitboxPro antigo para a colisao.
+    -- A hitbox ampliada continua sem colisao fisica.
+    ballCollider = createOriginalSizeCollider(b)
+    b.CanCollide = false
+    b.Size = sz3()
+    b.Transparency = bClone and 1 or orig.Transparency
+end
+
+startReach = function()
+    if rConn then return end
+    rConn = RS.Stepped:Connect(function()
+        if not reachEnabled() then cleanBall() return end
+        local n = nearest()
+        if not n then if bRef then cleanBall() end return end
+        if n ~= bRef then setupBall(n) end
+        if not (bRef and bRef.Parent) then cleanBall() return end
+        -- Mesmo principio do script antigo: a bola ampliada nunca colide.
+        -- A copia ancorada segue a bola real a cada Stepped, sem weld.
+        bRef.CanCollide = false
+        if ballCollider and ballCollider.Parent then
+            ballCollider.Size = orig.Size
+            ballCollider.CollisionGroup = bRef.CollisionGroup
+            ballCollider.CFrame = bRef.CFrame
+            ballCollider.CanCollide = cfg.ballCollision
+        end
+        bRef.Size = sz3()
+        bRef.Transparency = bClone and 1 or orig.Transparency
+    end)
+    vConn = RS.RenderStepped:Connect(function()
+        if not (bRef and bRef.Parent) then return end
+        local cf = bRef.CFrame
+        if bClone then bClone.CFrame = cf end
+        if qPart then qPart.CFrame = cf end
+        if hbPart then
+            hbPart.CFrame = CFrame.new(cf.Position)
+            hbPart.Size = sz3()
+            hbPart.Transparency = cfg.hbShow and 0.75 or 1
+        end
+        if sBox then sBox.Visible = cfg.hbShow end
+    end)
+end
+
+stopReach = function()
+    if rConn then rConn:Disconnect() rConn = nil end
+    if vConn then vConn:Disconnect() vConn = nil end
+    cleanBall()
+end
+
+onAccent(function()
+    if hbPart then hbPart.Color = ACCENT end
+    if sBox then sBox.Color3 = ACCENT sBox.SurfaceColor3 = ACCENT end
+end)
+end
+
+------------------------------------------------------------------ Auto-Click
+local startAuto, stopAuto
+do
+local aConn, lastC, mouseHeld, heldPos = nil, 0, false, Vector2.new()
+
+local function simClick()
+    local gui = lp.PlayerGui:FindFirstChild("Main")
+    local c = gui and gui.AbsoluteSize / 2 or Vector2.new(960, 540)
+    heldPos = c mouseHeld = true
+    VIM:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 0)
+    task.wait(cfg.hold)
+    if mouseHeld then
+        VIM:SendMouseButtonEvent(c.X, c.Y, 0, false, game, 0)
+        mouseHeld = false
+    end
+end
+
+startAuto = function()
+    if aConn then return end
+    aConn = RS.Stepped:Connect(function()
+        if not cfg.autoOn then return end
+        if mouseHeld or tick() - lastC < cfg.interval then return end
+        local h = hrp() if not h then return end
+        local f = workspace:FindFirstChild("Footballs") if not f then return end
+        for _, v in ipairs(f:GetChildren()) do
+            if v:IsA("BasePart") and v.Name == "Ball" and (v.Position - h.Position).Magnitude <= cfg.autoDist then
+                lastC = tick() task.spawn(simClick) return
+            end
+        end
+    end)
+end
+
+stopAuto = function()
+    if aConn then aConn:Disconnect() aConn = nil end
+    if mouseHeld then
+        pcall(function() VIM:SendMouseButtonEvent(heldPos.X, heldPos.Y, 0, false, game, 0) end)
+        mouseHeld = false
+    end
+end
+end
+
+------------------------------------------------------------------ Air Helper
+local startAir, stopAir
+do
+local airP, airConn, airSConn = {}, nil, nil
+
+stopAir = function()
+    if airConn then airConn:Disconnect() airConn = nil end
+    if airSConn then airSConn:Disconnect() airSConn = nil end
+    for _, platform in pairs(airP) do
+        if platform and platform.Parent then platform:Destroy() end
+    end
+    table.clear(airP)
+end
+
+startAir = function()
+    stopAir()
+    local folder = workspace:FindFirstChild("Footballs")
+    if not folder then return end
+    ensureStores()
+    local function make(ball)
+        if not (ball and ball:IsA("BasePart")) or airP[ball] then return end
+        local part = Instance.new("Part")
+        part.Name = "AirPlatform"
+        part.Anchored = true
+        part.Massless = true
+        part.CastShadow = false
+        part.CanCollide = false
+        part.CanTouch = false
+        part.CanQuery = false
+        part.Transparency = 1
+        part.Material = Enum.Material.ForceField
+        part.Color = ACCENT
+        part.Size = Vector3.new(cfg.airSize, 1, cfg.airSize)
+        part.CFrame = CFrame.new(ball.Position.X, ball.Position.Y - 1.2, ball.Position.Z)
+        part.Parent = airStore
+        airP[ball] = part
+    end
+    for _, ball in ipairs(folder:GetChildren()) do make(ball) end
+    airConn = folder.ChildAdded:Connect(make)
+    airSConn = RS.Heartbeat:Connect(function()
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local st = hum and hum:GetState()
+        local airborne = st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall
+        for ball, part in pairs(airP) do
+            if not ball.Parent or not part.Parent then
+                if part.Parent then part:Destroy() end
+                airP[ball] = nil
+            else
+                part.CFrame = CFrame.new(ball.Position.X, ball.Position.Y - 1.2, ball.Position.Z)
+                part.Size = Vector3.new(cfg.airSize, 1, cfg.airSize)
+                part.Color = ACCENT
+                part.Transparency = cfg.airShow and 0.72 or 1
+                -- Mesmo comportamento do Air Helper original: sólido durante Jumping e Freefall.
+                local active = cfg.airOn and airborne
+                part.CanCollide = active
+                part.CanTouch = active
+            end
+        end
+    end)
+end
+end
+
+local function setReach(v)
+    cfg.reachOn = v
+    if v then startReach() elseif not burstActive then stopReach() end
+end
+
+local function startBurst()
+    if not alive then return end
+    burstToken = burstToken + 1
+    local my = burstToken
+    burstActive = true
+    startReach()
+    task.delay(cfg.burstTime, function()
+        if burstToken ~= my then return end
+        burstActive = false
+        if not cfg.reachOn then stopReach() end
+    end)
+end
+------------------------------------------------------------------ Charge Speed (velocidade de caminhada do personagem)
+-- Ativo enquanto o toggle estiver ligado. Não depende do clique do mouse.
+local chargeConn, chargeHum, previousWalkSpeed, lastAppliedSpeed = nil, nil, nil, nil
+
+local function restoreChargeSpeed()
+    if chargeHum and chargeHum.Parent and previousWalkSpeed ~= nil then
+        pcall(function()
+            -- Só restaura se a velocidade ainda for a última definida por esta opção.
+            if chargeHum.WalkSpeed == lastAppliedSpeed then
+                chargeHum.WalkSpeed = previousWalkSpeed
+            end
+        end)
+    end
+    chargeHum, previousWalkSpeed, lastAppliedSpeed = nil, nil, nil
+end
+
+local function stopChargeSpeed()
+    if chargeConn then chargeConn:Disconnect() chargeConn = nil end
+    restoreChargeSpeed()
+end
+
+local function applyChargeSpeed()
+    if not cfg.chargeOn then return end
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then
+        restoreChargeSpeed()
+        return
+    end
+    if chargeHum ~= hum then
+        restoreChargeSpeed()
+        chargeHum = hum
+        previousWalkSpeed = hum.WalkSpeed
+    end
+    local speed = math.clamp(tonumber(cfg.chargeSpeed) or 24, 22, 27)
+    hum.WalkSpeed = speed
+    lastAppliedSpeed = speed
+end
+
+local function startChargeSpeed()
+    if chargeConn then return end
+    applyChargeSpeed() -- aplica imediatamente, sem esperar um clique
+    chargeConn = RS.Heartbeat:Connect(applyChargeSpeed)
+end
+
+local function setChargeSpeed(v)
+    cfg.chargeOn = v
+    if v then startChargeSpeed() else stopChargeSpeed() end
+end
+
+local function setAuto(v) cfg.autoOn = v if v then startAuto() else stopAuto() end end
+local function setAir(v) cfg.airOn = v if v then startAir() else stopAir() end end
+
+track(lp.CharacterAdded:Connect(function()
+    task.wait(1)
+    if not alive then return end
+    if reachEnabled() then startReach() end
+    if cfg.autoOn then startAuto() end
+    if cfg.airOn then startAir() end
+end))
+
+------------------------------------------------------------------ Limite de FPS (única flag mantida)
+local FPS_FLAG = "DFIntTaskSchedulerTargetFps"
+local previousFPSCap, previousFPSFlag
+local capKnown, flagKnown = false, false
+if type(getfpscap) == "function" then
+    local ok, value = pcall(getfpscap)
+    if ok and type(value) == "number" and value >= 0 then
+        previousFPSCap, capKnown = value, true
+    end
+end
+if type(getfflag) == "function" then
+    local ok, value = pcall(getfflag, FPS_FLAG)
+    if ok and value ~= nil then previousFPSFlag, flagKnown = tostring(value), true end
+end
+
+local function applyFPS(target)
+    target = tonumber(target)
+    if not target or target ~= target or target == math.huge or target == -math.huge
+        or (target ~= 0 and (target < 30 or target > 5000)) then
+        return false, "FPS: digite 30 a 5000 ou use FPS INF"
+    end
+    target = math.floor(target)
+    local capSent, capConfirmed, capRead = false, false, nil
+    if type(setfpscap) == "function" then
+        local ok, result = pcall(setfpscap, target)
+        capSent = ok and result ~= false
+        if capSent and type(getfpscap) == "function" then
+            local readOk, current = pcall(getfpscap)
+            if readOk and type(current) == "number" then
+                capRead = current
+                capConfirmed = target == 0 and (current == 0 or current >= 1000)
+                    or (target ~= 0 and math.abs(current - target) <= 1)
+            end
+        end
+    end
+    local flagSent = false
+    if type(setfflag) == "function" and not capConfirmed then
+        local ok, result = pcall(setfflag, FPS_FLAG, tostring(target == 0 and 9999 or target))
+        flagSent = ok and result ~= false
+    end
+    if not (capSent or flagSent) then
+        return false, "Executor sem suporte a setfpscap/setfflag"
+    end
+    if capRead ~= nil and not capConfirmed and not flagSent then
+        return false, "Executor não aplicou " .. (target == 0 and "FPS INF" or tostring(target) .. " FPS")
+            .. "; limite atual reportado: " .. tostring(capRead)
+    end
+    settings.flags = {[FPS_FLAG] = tostring(target)} -- 0 = FPS INF
+    if target > 0 then settings.fpsManualTarget = target end
+    saveSettings()
+    if capConfirmed then
+        return true, (target == 0 and "FPS sem limite confirmado" or "Limite de FPS confirmado: " .. target)
+    end
+    if capRead ~= nil then
+        return true, "Solicitado " .. (target == 0 and "sem limite" or tostring(target))
+            .. " FPS, mas getfpscap informa " .. tostring(capRead)
+            .. ". " .. (flagSent and "Flag alternativa enviada, sem confirmação." or "Executor pode impor outro limite.")
+    end
+    return true, "FPS " .. (target == 0 and "sem limite" or tostring(target))
+        .. " solicitado; não foi possível confirmar o limite real no executor."
+end
+
+local function restoreFPS(forget)
+    if capKnown and type(setfpscap) == "function" then pcall(setfpscap, previousFPSCap) end
+    if flagKnown and type(setfflag) == "function" then pcall(setfflag, FPS_FLAG, previousFPSFlag) end
+    if forget then settings.flags = {} saveSettings() end
+    return capKnown or flagKnown
+end
+
+------------------------------------------------------------------ Sky
+local SKIES, restoreSky, selectSky
+do
+local SKY_PROPS = {
+    "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp",
+    "SkyboxBackContent", "SkyboxDownContent", "SkyboxFrontContent",
+    "SkyboxLeftContent", "SkyboxRightContent", "SkyboxUpContent",
+    "SunTextureId", "MoonTextureId", "SunTextureContent", "MoonTextureContent",
+    "StarCount", "SunAngularSize", "MoonAngularSize", "CelestialBodiesShown", "SkyboxOrientation",
+}
+local FACES = {
+    {"Bk", "SkyboxBk", "SkyboxBackContent"}, {"Dn", "SkyboxDn", "SkyboxDownContent"},
+    {"Ft", "SkyboxFt", "SkyboxFrontContent"}, {"Lf", "SkyboxLf", "SkyboxLeftContent"},
+    {"Rt", "SkyboxRt", "SkyboxRightContent"}, {"Up", "SkyboxUp", "SkyboxUpContent"},
+}
+-- IDs transcritos de prints do Roblox Studio (Sky em Lighting); não medidos em runtime
+SKIES = {
+    {key = "sunset", name = "Simple Sunset Sky", stars = 3000, moon = 0, sun = 0,
+        faces = {Bk = "116125630991600", Dn = "129095827049856", Ft = "102861865671030",
+                 Lf = "101856865035667", Rt = "91813273790778", Up = "72828282060364"}},
+    {key = "dune", name = "Dune Sky", stars = 3000, moon = 0, sun = 0,
+        faces = {Bk = "119761561936004", Dn = "112913253029218", Ft = "71766471664507",
+                 Lf = "73469705958603", Rt = "130460752130304", Up = "73402351227920"}},
+    {key = "strawberry", name = "Strawberry Cream Cloudlight Sky", stars = 3000, moon = 11, sun = 0, celestial = true,
+        faces = {Bk = "80403614505548", Dn = "123775700302282", Ft = "70765577046863",
+                 Lf = "82070602707442", Rt = "136670714341236", Up = "124610619629033"}},
+    {key = "anime_night", name = "Anime Night Valley", stars = 3000, moon = 11, sun = 0, celestial = true,
+        faces = {Bk = "96697251912136", Dn = "91399732410106", Ft = "110431742978631",
+                 Lf = "125600205318746", Rt = "73098421727194", Up = "135134371880451"}},
+    {key = "sky_classic_a", name = "Sky A", stars = 5000, moon = 11, sun = 11, celestial = false,
+        faces = {Bk = "76799255392351", Dn = "118326602406771", Ft = "134774179027831",
+                 Lf = "75788392617068", Rt = "119312267154462", Up = "115689518778407"}},
+    {key = "sky_classic_b", name = "Sky B", stars = 5000, moon = 11, sun = 11, celestial = false,
+        faces = {Bk = "81858320098344", Dn = "38472117789684", Ft = "95687237979398",
+                 Lf = "84924000207295", Rt = "99961685452126", Up = "104038404823203"}},
+    {key = "japanese_spring_hd", name = "JapaneseSpringSky_HD", stars = 3000, moon = 11, sun = 11, celestial = true,
+        faces = {Bk = "122076196453002", Dn = "129469057577973", Ft = "139156344241065",
+                 Lf = "122849389458893", Rt = "9257906444640", Up = "96364407339806"}},
+    {key = "sky_classic_c", name = "Sky C", stars = 3000, moon = 11, sun = 21, celestial = false,
+        faces = {Bk = "16262356578", Dn = "16262358026", Ft = "16262360469",
+                 Lf = "16262362003", Rt = "16262363873", Up = "16262366016"}},
+    {key = "dark_orange_clouds", name = "Dark Clouds Orange Atmosphere Sky", stars = 3000, moon = 0, sun = 0, celestial = true,
+        faces = {Bk = "89282015004143", Dn = "127701256383933", Ft = "76229972894144",
+                 Lf = "72598152891945", Rt = "137974714453848", Up = "124644320445827"}},
+}
+
+local skyObj, skyCreated, skySnap = nil, false, nil
+
+local function trySet(obj, name, value)
+    return (pcall(function() obj[name] = value end))
+end
+
+local function content(uri)
+    local ok, c = pcall(function() return Content.fromUri(uri) end)
+    if ok then return c end
+end
+
+local function ensureSky()
+    if skyObj and skyObj.Parent then return skyObj end
+    skyObj = Lighting:FindFirstChildOfClass("Sky")
+    if not skyObj then
+        skyObj = Instance.new("Sky") skyObj.Name = "_sky" skyObj.Parent = Lighting skyCreated = true
+    end
+    return skyObj
+end
+
+local function snapshotSky(sky)
+    skySnap = {}
+    for _, name in ipairs(SKY_PROPS) do
+        local ok, v = pcall(function() return sky[name] end)
+        if ok and v ~= nil then skySnap[#skySnap + 1] = {name, v} end
+    end
+end
+
+local function applySky(entry)
+    local sky = ensureSky()
+    if not skySnap and not skyCreated then snapshotSky(sky) end
+    local legacyOk, contentOk = 0, 0
+    local function uriVariants(id)
+        id = tostring(id or "")
+        return {
+            "rbxassetid://" .. id,
+            "http://www.roblox.com/asset/?id=" .. id,
+            "https://www.roblox.com/asset/?id=" .. id,
+        }
+    end
+    for _, f in ipairs(FACES) do
+        local faceApplied = false
+        for _, uri in ipairs(uriVariants(entry.faces[f[1]])) do
+            local localLegacy, localContent = false, false
+            if trySet(sky, f[2], uri) then
+                localLegacy = true
+            end
+            local c = content(uri)
+            if c and trySet(sky, f[3], c) then
+                localContent = true
+            end
+            if localLegacy or localContent then
+                if localLegacy then legacyOk = legacyOk + 1 end
+                if localContent then contentOk = contentOk + 1 end
+                faceApplied = true
+                break
+            end
+        end
+        if not faceApplied then
+            local fallbackUri = "rbxassetid://" .. tostring(entry.faces[f[1]] or "")
+            trySet(sky, f[2], fallbackUri)
+        end
+    end
+    trySet(sky, "CelestialBodiesShown", entry.celestial ~= false)
+    trySet(sky, "StarCount", entry.stars)
+    trySet(sky, "SunAngularSize", entry.sun)
+    trySet(sky, "MoonAngularSize", entry.moon)
+    local sunUri = entry.sunTexture or "rbxasset://sky/sun.jpg"
+    local moonUri = entry.moonTexture or "rbxasset://sky/moon.jpg"
+    trySet(sky, "SunTextureId", sunUri)
+    trySet(sky, "MoonTextureId", moonUri)
+    local sc, mc = content(sunUri), content(moonUri)
+    if sc then trySet(sky, "SunTextureContent", sc) end
+    if mc then trySet(sky, "MoonTextureContent", mc) end
+    if legacyOk + contentOk == 0 then return false, "nenhuma propriedade de face aceitou o valor" end
+    return true, string.format("%s aplicada (faces: %d/6 via ContentId, %d/6 via Content)", entry.name, legacyOk, contentOk)
+end
+
+restoreSky = function()
+    if skyCreated then
+        pcall(function() skyObj:Destroy() end)
+        skyObj = nil skyCreated = false
+        return
+    end
+    if skyObj and skyObj.Parent and skySnap then
+        for _, e in ipairs(skySnap) do trySet(skyObj, e[1], e[2]) end
+    end
+end
+
+selectSky = function(key)
+    if key == "orig" then
+        restoreSky()
+        return true, "Sky original restaurada"
+    end
+    for _, e in ipairs(SKIES) do
+        if e.key == key then return applySky(e) end
+    end
+    return false, "sky desconhecida"
+end
+end
+
+------------------------------------------------------------------ Jogo mais limpo
+local cleanBags = {shadows = {}, fx = {}, parts = {}, terrain = {}, quality = {}, gray = {}}
+local bagRestore, setShadows, setFx, setParticles, setTerrain, setQuality, setGrayWorld
+do
+
+local function bagSet(bag, inst, prop, val)
+    local ok, old = pcall(function() return inst[prop] end)
+    if not ok then return false end
+    bag[#bag + 1] = {inst, prop, old}
+    return (pcall(function() inst[prop] = val end))
+end
+
+bagRestore = function(bag)
+    for k = #bag, 1, -1 do
+        local e = bag[k]
+        pcall(function() e[1][e[2]] = e[3] end)
+    end
+    table.clear(bag)
+end
+
+setShadows = function(v)
+    if v then return bagSet(cleanBags.shadows, Lighting, "GlobalShadows", false) end
+    bagRestore(cleanBags.shadows) return true
+end
+
+setFx = function(v)
+    if not v then bagRestore(cleanBags.fx) return true end
+    local anyOk = false
+    local containers = {Lighting, workspace.CurrentCamera}
+    for _, root in ipairs(containers) do
+        if root then
+            for _, d in ipairs(root:GetChildren()) do
+                if d:IsA("PostEffect") then
+                    anyOk = bagSet(cleanBags.fx, d, "Enabled", false) or anyOk
+                elseif d:IsA("Atmosphere") then
+                    anyOk = bagSet(cleanBags.fx, d, "Density", 0) or anyOk
+                    anyOk = bagSet(cleanBags.fx, d, "Haze", 0) or anyOk
+                end
+            end
+        end
+    end
+    anyOk = bagSet(cleanBags.fx, Lighting, "FogEnd", 1000000) or anyOk
+    return anyOk
+end
+
+local FX_CLASSES = {"ParticleEmitter", "Trail", "Beam", "Fire", "Smoke", "Sparkles"}
+local function isFx(d)
+    for _, c in ipairs(FX_CLASSES) do
+        if d:IsA(c) then return true end
+    end
+    return false
+end
+
+local particlesActive, partsConn = false, nil
+setParticles = function(v)
+    particlesActive = v
+    if v then
+        if partsConn then partsConn:Disconnect() end
+        partsConn = workspace.DescendantAdded:Connect(function(d)
+            if particlesActive and isFx(d) then bagSet(cleanBags.parts, d, "Enabled", false) end
+        end)
+        task.spawn(function()
+            local n = 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if not particlesActive or not alive then break end
+                if isFx(d) then bagSet(cleanBags.parts, d, "Enabled", false) end
+                n = n + 1
+                if n % 1500 == 0 then task.wait() end
+            end
+        end)
+    else
+        if partsConn then partsConn:Disconnect() partsConn = nil end
+        bagRestore(cleanBags.parts)
+    end
+    return true
+end
+
+setTerrain = function(v)
+    if not v then bagRestore(cleanBags.terrain) return true end
+    local t = workspace:FindFirstChildOfClass("Terrain")
+    if not t then return false end
+    return bagSet(cleanBags.terrain, t, "Decoration", false)
+end
+
+setQuality = function(v)
+    if not v then bagRestore(cleanBags.quality) return true end
+    local ok, r = pcall(function() return RobloxSettings().Rendering end)
+    if not ok or not r then return false end
+    return bagSet(cleanBags.quality, r, "QualityLevel", Enum.QualityLevel.Level01)
+end
+
+local grayWorldActive, grayWorldConn = false, nil
+local GRAY_COLOR = Color3.fromRGB(128, 128, 128)
+local function applyGrayFlat(inst)
+    local anyOk = false
+    if inst:IsA("BasePart") then
+        anyOk = bagSet(cleanBags.gray, inst, "Color", GRAY_COLOR) or anyOk
+        anyOk = bagSet(cleanBags.gray, inst, "Material", Enum.Material.SmoothPlastic) or anyOk
+        anyOk = bagSet(cleanBags.gray, inst, "Reflectance", 0) or anyOk
+    end
+    if inst:IsA("MeshPart") then
+        anyOk = bagSet(cleanBags.gray, inst, "TextureID", "") or anyOk
+    elseif inst:IsA("SpecialMesh") or inst:IsA("FileMesh") then
+        anyOk = bagSet(cleanBags.gray, inst, "TextureId", "") or anyOk
+        pcall(function() inst.VertexColor = Vector3.new(0.7, 0.7, 0.7) end)
+        anyOk = true
+    elseif inst:IsA("Decal") or inst:IsA("Texture") then
+        anyOk = bagSet(cleanBags.gray, inst, "Transparency", 1) or anyOk
+    elseif inst:IsA("SurfaceAppearance") then
+        anyOk = bagSet(cleanBags.gray, inst, "ColorMap", "") or anyOk
+        anyOk = bagSet(cleanBags.gray, inst, "MetalnessMap", "") or anyOk
+        anyOk = bagSet(cleanBags.gray, inst, "NormalMap", "") or anyOk
+        anyOk = bagSet(cleanBags.gray, inst, "RoughnessMap", "") or anyOk
+    end
+    return anyOk
+end
+
+setGrayWorld = function(v)
+    grayWorldActive = v
+    if not v then
+        if grayWorldConn then grayWorldConn:Disconnect() grayWorldConn = nil end
+        bagRestore(cleanBags.gray)
+        return true
+    end
+    if grayWorldConn then grayWorldConn:Disconnect() end
+    grayWorldConn = workspace.DescendantAdded:Connect(function(d)
+        if grayWorldActive then applyGrayFlat(d) end
+    end)
+    local anyOk = false
+    task.spawn(function()
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if not grayWorldActive or not alive then break end
+            anyOk = applyGrayFlat(d) or anyOk
+            n = n + 1
+            if n % 1200 == 0 then task.wait() end
+        end
+    end)
+    return true
+end
+end
+
+-- A propriedade de teste IncomingReplicationLag não altera a latência física do Wi-Fi.
+-- 0 segundos é o padrão do atraso ARTIFICIAL recebido; nunca restaurar um snapshot
+-- antigo, que pode ter sido capturado quando MS INF estava ativado.
+local function applyReplicationLag(enabled)
+    local success, detail = pcall(function()
+        local ns = RobloxSettings().Network
+        if not ns then error("NetworkSettings indisponível") end
+        local target = enabled and (cfg.netLagMs / 1000) or 0
+        ns.IncomingReplicationLag = target
+        local confirmed = ns.IncomingReplicationLag
+        if type(confirmed) ~= "number" or math.abs(confirmed - target) > 0.005 then
+            error("Roblox não confirmou o valor " .. tostring(target) .. " s")
+        end
+        return enabled and ("Atraso artificial recebido: +" .. tostring(cfg.netLagMs) .. " ms")
+            or "Atraso artificial restaurado para 0 ms"
+    end)
+    if not success then return false, tostring(detail) end
+    return true, detail
+end
+
+local function restoreNetworkDefaults()
+    cfg.netLagOn = false
+    cfg.netLagMs = 0
+    settings.netLagOn = false
+    settings.netLagMs = 0
+    saveSettings()
+    local ok, msg = applyReplicationLag(false)
+    if ok then return true, "Atraso extra: 0 ms (padrão). Ping da internet não foi modificado." end
+    return false, "Configuração salva limpa, mas não foi possível confirmar 0 ms: " .. tostring(msg)
+end
+
+-- Resgata até sessões em que o script antigo foi desinjetado com MS alto.
+local startupNetworkRestored, startupNetworkMessage = restoreNetworkDefaults()
+
+
+------------------------------------------------------------------ usuários do hub no MESMO servidor (cooperação opt-in)
+-- O cliente não consegue ler LocalScripts de outros jogadores.
+-- O RemoteEvent só existe em jogos cujo dono instala o módulo do servidor.
+local PRESENCE_REMOTE = "GotiHubPresenceV1"
+local presenceJoined = false
+local presenceEvent = nil
+local function leavePresence()
+    if presenceJoined and presenceEvent and presenceEvent.Parent then
+        pcall(function() presenceEvent:FireServer("leave") end)
+    end
+    presenceJoined = false
+    presenceEvent = nil
+end
+
+-- desliga todas as funções e restaura tudo o que foi alterado no jogo
+local function resetFeatures()
+    leavePresence()
+    cfg.reachOn = false cfg.autoOn = false cfg.airOn = false cfg.chargeOn = false cfg.netLagOn = false
+    burstActive = false burstToken = burstToken + 1
+    pcall(stopReach) pcall(stopAuto) pcall(stopAir) pcall(stopChargeSpeed)
+    pcall(restoreNetworkDefaults)
+    pcall(restoreFPS, false)
+    pcall(restoreSky)
+    pcall(setParticles, false)
+    for _, bag in pairs(cleanBags) do pcall(bagRestore, bag) end
+end
+
+------------------------------------------------------------------ funções de texto e relógio (configs)
+local function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+local function now()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    if ok and type(t) == "number" and t > 1e9 then return math.floor(t) end
+    return os.time()
+end
+
+------------------------------------------------------------------ configs por nome
+local CFG_RANGES = {
+    chargeSpeed = {22, 27}, reach = {2.25, 25}, autoDist = {2, 25}, hold = {0.05, 1}, interval = {0.05, 2},
+    airSize = {3, 30}, burstSize = {2.25, 40}, burstTime = {0.5, 15},
+}
+local CFG_BOOLS = {"hbShow", "ballCollision", "airShow", "reachOn", "autoOn", "airOn", "chargeOn"}
+local BIND_FIELDS = {"menuKey", "keyReach", "keyAuto", "keyAir", "keyBurst", "keyCharge"}
+
+local function validCfgName(n)
+    n = trim(n)
+    if #n < 1 or #n > 32 or not n:match("^[%w _%-]+$") then return nil end
+    return n
+end
+
+local function loadConfigs()
+    local data = readJSON(CFG_SAVE)
+    if data and type(data.configs) == "table" then return data.configs end
+    return {}
+end
+
+local function configNames()
+    local names = {}
+    for n, v in pairs(loadConfigs()) do
+        if type(n) == "string" and type(v) == "table" then names[#names + 1] = n end
+    end
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+    return names
+end
+
+local function snapshotConfig()
+    local c = {}
+    for k in pairs(CFG_RANGES) do c[k] = cfg[k] end
+    for _, k in ipairs(CFG_BOOLS) do c[k] = cfg[k] and true or false end
+    local binds = {}
+    for _, k in ipairs(BIND_FIELDS) do binds[k] = settings[k] end
+    return {cfg = c, accent = {settings.accent[1], settings.accent[2], settings.accent[3]}, binds = binds,
+            fps = settings.flags[FPS_FLAG], fpsManualTarget = settings.fpsManualTarget, wallpaper = settings.wallpaper, cardAlpha = settings.cardAlpha, deviceChoice = settings.deviceChoice, savedAt = now()}
+end
+
+local function saveConfig(name)
+    name = validCfgName(name)
+    if not name then return false, "Nome inválido (1 a 32: letras, números, espaço, _ ou -)." end
+    if not hasFS then return false, "Executor sem writefile." end
+    local all = loadConfigs()
+    local existed = all[name] ~= nil
+    all[name] = snapshotConfig()
+    if not writeJSON(CFG_SAVE, {configs = all}) then return false, "Falha ao salvar (writefile)." end
+    return true, (existed and "Config sobrescrita: " or "Config salva: ") .. name
+end
+
+local function deleteConfig(name)
+    name = validCfgName(name)
+    local all = loadConfigs()
+    if not name or not all[name] then return false, "Config não encontrada." end
+    all[name] = nil
+    if not writeJSON(CFG_SAVE, {configs = all}) then return false, "Falha ao salvar (writefile)." end
+    return true, "Config excluída: " .. name
+end
+
+-- aplica os valores de uma config (validados) em cfg/settings; devolve quais funções devem ligar
+local function applyConfigData(d)
+    local want = {}
+    if type(d.cfg) == "table" then
+        for k, r in pairs(CFG_RANGES) do
+            local v = tonumber(d.cfg[k])
+            if v and v == v then cfg[k] = math.clamp(v, r[1], r[2]) end
+        end
+        for _, k in ipairs(CFG_BOOLS) do
+            if type(d.cfg[k]) == "boolean" then
+                if k == "reachOn" or k == "autoOn" or k == "airOn" or k == "chargeOn" or k == "netLagOn" then want[k] = d.cfg[k] else cfg[k] = d.cfg[k] end
+            end
+        end
+    end
+    if type(d.accent) == "table" then
+        local a = {}
+        for i = 1, 3 do a[i] = tonumber(d.accent[i]) end
+        if a[1] and a[2] and a[3] then
+            settings.accent = {math.clamp(math.floor(a[1]), 0, 255), math.clamp(math.floor(a[2]), 0, 255), math.clamp(math.floor(a[3]), 0, 255)}
+        end
+    end
+    if type(d.binds) == "table" then
+        for _, k in ipairs(BIND_FIELDS) do
+            if validKey(d.binds[k]) then settings[k] = d.binds[k] end
+        end
+    end
+    local fps = tonumber(d.fps)
+    if fps and (fps == 0 or (fps >= 30 and fps <= 5000)) then settings.flags = {[FPS_FLAG] = tostring(math.floor(fps))}
+    else settings.flags = {} end
+    local manual = tonumber(d.fpsManualTarget)
+    if manual and manual >= 30 and manual <= 5000 then
+        settings.fpsManualTarget = math.floor(manual)
+    elseif fps and fps >= 30 and fps <= 5000 then
+        settings.fpsManualTarget = math.floor(fps)
+    end
+    if validWallpaper(d.wallpaper) then settings.wallpaper = d.wallpaper end
+    if validDeviceChoice(d.deviceChoice) then settings.deviceChoice = d.deviceChoice end
+    if parseCardAlpha(d.cardAlpha) then settings.cardAlpha = parseCardAlpha(d.cardAlpha) end
+    -- Configs antigas não podem reativar atraso de rede ao serem carregadas.
+    cfg.netLagOn = false
+    settings.netLagOn = false
+    settings.netLagMs = 0
+    cfg.netLagMs = 0
+    saveSettings()
+    return want
+end
+
+local function resetToDefaults()
+    for k, v in pairs(DEFAULT_CFG) do cfg[k] = v end
+    settings.accent = {DEFAULT_SETTINGS.accent[1], DEFAULT_SETTINGS.accent[2], DEFAULT_SETTINGS.accent[3]}
+    for _, k in ipairs(BIND_FIELDS) do settings[k] = DEFAULT_SETTINGS[k] end
+    settings.flags = {}
+    settings.fpsManualTarget = DEFAULT_SETTINGS.fpsManualTarget
+    settings.wallpaper = DEFAULT_SETTINGS.wallpaper
+    settings.cardAlpha = DEFAULT_SETTINGS.cardAlpha
+    settings.netLagOn = DEFAULT_SETTINGS.netLagOn
+    settings.netLagMs = DEFAULT_SETTINGS.netLagMs
+    settings.deviceChoice = DEFAULT_SETTINGS.deviceChoice
+    saveSettings()
+end
+
+------------------------------------------------------------------ UI: base
+local sg = Instance.new("ScreenGui") sg.Name = "_g" sg.ResetOnSpawn = false sg.DisplayOrder = 50
+sg.IgnoreGuiInset = true sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling sg.Parent = lp.PlayerGui
+
+local BG = Color3.fromRGB(12, 16, 24)
+local SB = Color3.fromRGB(17, 22, 32)
+local PN = Color3.fromRGB(24, 31, 44)
+local PN2 = Color3.fromRGB(31, 40, 56)
+local BR = Color3.fromRGB(44, 56, 72)
+local WH = Color3.fromRGB(248, 250, 252)
+local TX = Color3.fromRGB(222, 231, 239)
+local SU = Color3.fromRGB(138, 156, 175)
+local RD = Color3.fromRGB(198, 64, 73)
+local WARN = Color3.fromRGB(235, 160, 70)
+local OFF = Color3.fromRGB(52, 64, 80)
+
+local function corner(p, r)
+    local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, r or 8) c.Parent = p return c
+end
+local function stroke(p, c, t)
+    local s = Instance.new("UIStroke") s.Color = c or BR s.Thickness = t or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border s.Parent = p return s
+end
+local function tween(o, pr, d)
+    local t = TS:Create(o, TweenInfo.new(d or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), pr)
+    t:Play() return t
+end
+local function txt(p, t, sz, c, f, xa)
+    local l = Instance.new("TextLabel") l.BackgroundTransparency = 1 l.Text = t l.TextSize = sz
+    l.TextColor3 = c l.Font = f or Enum.Font.GothamMedium
+    l.TextXAlignment = xa or Enum.TextXAlignment.Left l.Parent = p return l
+end
+local function hover(obj, base, over, isActive)
+    track(obj.MouseEnter:Connect(function()
+        if not (isActive and isActive()) then tween(obj, {BackgroundColor3 = over}, 0.1) end
+    end))
+    track(obj.MouseLeave:Connect(function()
+        if not (isActive and isActive()) then tween(obj, {BackgroundColor3 = base}, 0.1) end
+    end))
+end
+local function viewport()
+    local cam = workspace.CurrentCamera
+    return cam and cam.ViewportSize or Vector2.new(1920, 1080)
+end
+
+-- arrasta `target` segurando `handle`; mantém dentro da tela; clique sem arrastar chama onClick
+local function makeDraggable(handle, target, onClick)
+    local dragging, moved, startPos, startAbs = false, false, nil, nil
+    track(handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            startPos = i.Position
+            startAbs = target.AbsolutePosition
+        end
+    end))
+    track(UIS.InputChanged:Connect(function(i)
+        if not dragging then return end
+        if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+        local dx, dy = i.Position.X - startPos.X, i.Position.Y - startPos.Y
+        if math.abs(dx) + math.abs(dy) > 4 then moved = true end
+        if not moved then return end
+        local vp, size = viewport(), target.AbsoluteSize
+        local x = math.clamp(startAbs.X + dx, 0, math.max(vp.X - size.X, 0))
+        local y = math.clamp(startAbs.Y + dy, 0, math.max(vp.Y - size.Y, 0))
+        target.AnchorPoint = Vector2.new(0, 0)
+        target.Position = UDim2.new(0, x, 0, y)
+    end))
+    track(UIS.InputEnded:Connect(function(i)
+        if not dragging then return end
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+            if not moved and onClick then onClick() end
+        end
+    end))
+end
+
+------------------------------------------------------------------ notificações
+local toastHolder = Instance.new("Frame") toastHolder.Size = UDim2.new(0, 270, 1, -24)
+toastHolder.Position = UDim2.new(1, -282, 0, 12) toastHolder.BackgroundTransparency = 1 toastHolder.Parent = sg
+do
+    local ll = Instance.new("UIListLayout") ll.Padding = UDim.new(0, 6) ll.SortOrder = Enum.SortOrder.LayoutOrder
+    ll.VerticalAlignment = Enum.VerticalAlignment.Bottom ll.Parent = toastHolder
+end
+local toastN = 0
+local function toast(msg, kind)
+    if not alive then return end
+    toastN = toastN + 1
+    local col = (kind == "warn" and WARN) or (kind == "err" and RD) or ACCENT
+    local f = Instance.new("Frame") f.Size = UDim2.new(1, 0, 0, 38) f.BackgroundColor3 = PN f.LayoutOrder = toastN
+    corner(f, 10) local st = stroke(f, BR)
+    local bar = Instance.new("Frame") bar.Size = UDim2.new(0, 3, 1, -14) bar.Position = UDim2.new(0, 8, 0, 7)
+    bar.BackgroundColor3 = col bar.BorderSizePixel = 0 bar.Parent = f corner(bar, 2)
+    local l = txt(f, msg, 11, TX, Enum.Font.GothamMedium) l.Size = UDim2.new(1, -28, 1, 0) l.Position = UDim2.new(0, 20, 0, 0)
+    l.TextWrapped = true l.TextTruncate = Enum.TextTruncate.AtEnd
+    f.Parent = toastHolder
+    task.delay(2.6, function()
+        if not f.Parent then return end
+        tween(f, {BackgroundTransparency = 1}, 0.25) tween(l, {TextTransparency = 1}, 0.25)
+        tween(bar, {BackgroundTransparency = 1}, 0.25) tween(st, {Transparency = 1}, 0.25)
+        task.wait(0.3)
+        if f.Parent then f:Destroy() end
+    end)
+end
+
+------------------------------------------------------------------ componentes
+local listening = nil -- captura de tecla em andamento
+local bindCbs = {}
+local function refreshBinds() for _, fn in ipairs(bindCbs) do pcall(fn) end end
+-- painéis que seguem o slider de opacidade (internamente armazenado como transparência)
+local glassList = {}
+local function applyGlass()
+    local a = settings.cardAlpha / 100
+    for _, o in ipairs(glassList) do pcall(function() o.BackgroundTransparency = a end) end
+end
+local function glass(o) glassList[#glassList + 1] = o o.BackgroundTransparency = settings.cardAlpha / 100 return o end
+
+local function section(parent, t)
+    local f = Instance.new("Frame") f.Size = UDim2.new(1, 0, 0, 22) f.BackgroundTransparency = 1 f.Parent = parent
+    local l = txt(f, t:upper(), 10, ACCENT, Enum.Font.GothamBold) l.Size = UDim2.new(1, 0, 1, 0)
+    l.TextYAlignment = Enum.TextYAlignment.Bottom
+    onAccent(function() l.TextColor3 = ACCENT end)
+end
+
+local function card(parent, h)
+    local c = Instance.new("Frame") c.Size = UDim2.new(1, 0, 0, h) c.BackgroundColor3 = PN c.Parent = parent
+    corner(c, 10) local s = stroke(c, BR)
+    glass(c)
+    return c, s
+end
+
+local function toggle(parent, name, desc, init, cb, bindField)
+    local c, st = card(parent, 56)
+    local l = txt(c, name, 13, WH, Enum.Font.GothamBold) l.Size = UDim2.new(1, -140, 0, 16) l.Position = UDim2.new(0, 14, 0, 10)
+    local d = txt(c, desc, 10, SU, Enum.Font.Gotham) d.Size = UDim2.new(1, -80, 0, 14) d.Position = UDim2.new(0, 14, 0, 30)
+    d.TextTruncate = Enum.TextTruncate.AtEnd
+    local tr = Instance.new("Frame") tr.Size = UDim2.new(0, 42, 0, 22) tr.Position = UDim2.new(1, -56, 0.5, -11) tr.Parent = c corner(tr, 11)
+    local pill = Instance.new("Frame") pill.Size = UDim2.new(0, 16, 0, 16) pill.BackgroundColor3 = WH pill.Parent = tr corner(pill, 8)
+    if bindField then
+        local badge = Instance.new("TextLabel") badge.AnchorPoint = Vector2.new(1, 0)
+        badge.Size = UDim2.new(0, 0, 0, 18) badge.AutomaticSize = Enum.AutomaticSize.X
+        badge.Position = UDim2.new(1, -66, 0, 9) badge.BackgroundColor3 = BG badge.TextColor3 = SU
+        badge.TextSize = 10 badge.Font = Enum.Font.GothamBold badge.Parent = c corner(badge, 5)
+        local bp = Instance.new("UIPadding") bp.PaddingLeft = UDim.new(0, 6) bp.PaddingRight = UDim.new(0, 6) bp.Parent = badge
+        local function refresh()
+            local k = settings[bindField]
+            badge.Visible = k ~= "None"
+            badge.Text = k
+        end
+        bindCbs[#bindCbs + 1] = refresh refresh()
+    end
+    local state = init
+    local obj = {}
+    local function paint(animate)
+        local col = state and ACCENT or OFF
+        local pos = state and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+        if animate then
+            tween(tr, {BackgroundColor3 = col}) tween(pill, {Position = pos})
+        else
+            tr.BackgroundColor3 = col pill.Position = pos
+        end
+    end
+    paint(false)
+    function obj.set(v, silent)
+        if state == v then return end
+        state = v paint(true)
+        if not silent then cb(v) end
+    end
+    function obj.get() return state end
+    local btn = Instance.new("TextButton") btn.Size = UDim2.new(1, 0, 1, 0) btn.BackgroundTransparency = 1
+    btn.Text = "" btn.ZIndex = 5 btn.Parent = c
+    track(btn.MouseButton1Click:Connect(function() obj.set(not state) end))
+    track(btn.MouseEnter:Connect(function() tween(c, {BackgroundColor3 = PN2}, 0.1) st.Color = ACCENT st.Transparency = 0.5 end))
+    track(btn.MouseLeave:Connect(function() tween(c, {BackgroundColor3 = PN}, 0.1) st.Color = BR st.Transparency = 0 end))
+    onAccent(function() paint(false) end)
+    return obj
+end
+
+local function slider(parent, name, mn, mx, init, dec, cb)
+    local c = card(parent, 60)
+    local mult = 10 ^ dec
+    local fmt = "%." .. dec .. "f"
+    local nl = txt(c, name, 12, TX) nl.Size = UDim2.new(0.6, 0, 0, 16) nl.Position = UDim2.new(0, 14, 0, 9)
+    -- valor clicável: digite um número e pressione Enter
+    local vl = Instance.new("TextBox") vl.AnchorPoint = Vector2.new(1, 0)
+    vl.Size = UDim2.new(0, 64, 0, 20) vl.Position = UDim2.new(1, -12, 0, 7)
+    vl.BackgroundColor3 = BG vl.Text = string.format(fmt, init) vl.TextSize = 12 vl.Font = Enum.Font.GothamBold
+    vl.TextXAlignment = Enum.TextXAlignment.Center vl.ClearTextOnFocus = false vl.Parent = c corner(vl, 6)
+    local tr = Instance.new("Frame") tr.Size = UDim2.new(1, -28, 0, 6) tr.Position = UDim2.new(0, 14, 0, 38)
+    tr.BackgroundColor3 = BR tr.Parent = c corner(tr, 3)
+    local pct = (init - mn) / (mx - mn)
+    local fi = Instance.new("Frame") fi.Size = UDim2.new(pct, 0, 1, 0) fi.Parent = tr corner(fi, 3)
+    local kn = Instance.new("Frame") kn.Size = UDim2.new(0, 14, 0, 14) kn.Position = UDim2.new(pct, -7, 0.5, -7)
+    kn.BackgroundColor3 = WH kn.Parent = tr corner(kn, 7)
+    onAccent(function() vl.TextColor3 = ACCENT fi.BackgroundColor3 = ACCENT end)
+    local current = init
+    local function setValue(v, fire)
+        v = math.clamp(math.floor(v * mult + 0.5) / mult, mn, mx)
+        current = v
+        local r = (v - mn) / (mx - mn)
+        fi.Size = UDim2.new(r, 0, 1, 0) kn.Position = UDim2.new(r, -7, 0.5, -7)
+        vl.Text = string.format(fmt, v)
+        if fire then cb(v) end
+    end
+    local hit = Instance.new("Frame") hit.Size = UDim2.new(1, -16, 0, 24) hit.Position = UDim2.new(0, 8, 0, 29)
+    hit.BackgroundTransparency = 1 hit.Parent = c
+    local dragging = false
+    local function fromX(x)
+        local r = math.clamp((x - tr.AbsolutePosition.X) / math.max(tr.AbsoluteSize.X, 1), 0, 1)
+        setValue(mn + r * (mx - mn), true)
+    end
+    track(hit.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = true fromX(i.Position.X)
+        end
+    end))
+    track(UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            fromX(i.Position.X)
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+    track(vl.FocusLost:Connect(function()
+        local raw = (vl.Text:gsub(",", ".")):gsub("%s+", ""):lower()
+        local n = tonumber(raw)
+        if not n and mx >= 1000 then
+            local thousands = raw:match("^([%d%.]+)k$")
+            if thousands then n = (tonumber(thousands) or 0) * 1000 end
+        end
+        if n and n == n and n ~= math.huge and n ~= -math.huge then
+            setValue(n, true)
+        else
+            vl.Text = string.format(fmt, current)
+        end
+    end))
+    return {set = setValue, get = function() return current end}
+end
+
+local function button(parent, text, color, cb)
+    local b = Instance.new("TextButton") b.Size = UDim2.new(1, 0, 0, 36) b.Text = text b.TextSize = 12
+    b.TextColor3 = WH b.Font = Enum.Font.GothamBold b.AutoButtonColor = true b.Parent = parent corner(b, 10)
+    if color then b.BackgroundColor3 = color else onAccent(function() b.BackgroundColor3 = ACCENT end) end
+    track(b.MouseButton1Click:Connect(cb))
+    return b
+end
+
+local function input(parent, placeholder, default)
+    local c = card(parent, 36)
+    local tb = Instance.new("TextBox") tb.Size = UDim2.new(1, -24, 1, 0) tb.Position = UDim2.new(0, 12, 0, 0)
+    tb.BackgroundTransparency = 1 tb.Text = default or "" tb.PlaceholderText = placeholder tb.PlaceholderColor3 = SU
+    tb.TextColor3 = WH tb.TextSize = 12 tb.Font = Enum.Font.GothamMedium tb.TextXAlignment = Enum.TextXAlignment.Left
+    tb.ClearTextOnFocus = false tb.Parent = c
+    return tb
+end
+
+local function noteCard(parent, text, color)
+    local c = card(parent, 40)
+    c.AutomaticSize = Enum.AutomaticSize.Y c.Size = UDim2.new(1, 0, 0, 40)
+    local l = txt(c, text, 10, color or SU, Enum.Font.Gotham) l.Size = UDim2.new(1, -24, 0, 0)
+    l.AutomaticSize = Enum.AutomaticSize.Y l.Position = UDim2.new(0, 12, 0, 0) l.TextWrapped = true
+    local p = Instance.new("UIPadding") p.PaddingTop = UDim.new(0, 12) p.PaddingBottom = UDim.new(0, 12) p.Parent = c
+    return l
+end
+
+local function keybind(parent, name, field)
+    local c = card(parent, 42)
+    local nl = txt(c, name, 12, TX) nl.Size = UDim2.new(1, -130, 1, 0) nl.Position = UDim2.new(0, 14, 0, 0)
+    local btn = Instance.new("TextButton") btn.Size = UDim2.new(0, 104, 0, 26) btn.Position = UDim2.new(1, -116, 0.5, -13)
+    btn.BackgroundColor3 = OFF btn.TextColor3 = WH btn.TextSize = 11 btn.Font = Enum.Font.GothamBold btn.AutoButtonColor = false
+    btn.Parent = c corner(btn, 8)
+    btn.Text = settings[field]
+    track(btn.MouseButton1Click:Connect(function()
+        if listening then listening.cancel() end
+        btn.Text = "pressione..." btn.BackgroundColor3 = ACCENT
+        listening = {
+            apply = function(n)
+                settings[field] = n saveSettings()
+                btn.Text = n btn.BackgroundColor3 = OFF
+                refreshBinds()
+            end,
+            cancel = function() btn.Text = settings[field] btn.BackgroundColor3 = OFF end,
+        }
+    end))
+end
+
+local function avatarImage(parent, size, pos)
+    local img = Instance.new("ImageLabel") img.Size = size img.Position = pos
+    img.BackgroundColor3 = OFF img.Image = "" img.Parent = parent
+    local c = Instance.new("UICorner") c.CornerRadius = UDim.new(1, 0) c.Parent = img
+    local s = stroke(img, ACCENT, 1.5)
+    onAccent(function() s.Color = ACCENT end)
+    task.spawn(function()
+        local ok, url = pcall(function()
+            return Players:GetUserThumbnailAsync(lp.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+        end)
+        if ok and url and img.Parent then img.Image = url end
+    end)
+    return img
+end
+
+------------------------------------------------------------------ menu principal
+local mainUI = nil
+local rebuildMain
+
+local function teardownMain()
+    resetFeatures()
+    listening = nil
+    disconnectAll(mainConns)
+    for k = #accentCbs, accentBase + 1, -1 do accentCbs[k] = nil end
+    table.clear(bindCbs)
+    table.clear(glassList)
+    if mainUI then
+        pcall(function() mainUI.win:Destroy() end)
+        if mainUI.netLagHud then pcall(function() mainUI.netLagHud:Destroy() end) end
+        mainUI = nil
+    end
+    if store then pcall(function() store:Destroy() end) store = nil end
+    if airStore then pcall(function() airStore:Destroy() end) airStore = nil end
+end
+
+local function buildMain()
+    -- Inicializa sempre com atraso artificial desligado.
+    cfg.netLagOn = false
+    cfg.netLagMs = 0
+    curConns = mainConns
+    accentBase = #accentCbs
+    ensureStores()
+
+    -- FPS salvo da sessão anterior
+    local fpsPersisted = tonumber(settings.flags[FPS_FLAG])
+    local fpsPersistSuccess, fpsPersistMessage = false, "FPS desativado"
+    if fpsPersisted then fpsPersistSuccess, fpsPersistMessage = applyFPS(fpsPersisted) end
+
+    local W, H, SIDE = 590, 450, 158
+    local win = Instance.new("Frame") win.Size = UDim2.new(0, W, 0, H)
+    win.Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2) win.BackgroundColor3 = BG win.Parent = sg
+    corner(win, 14) stroke(win, BR, 1.1)
+    local scale = Instance.new("UIScale") scale.Parent = win
+
+    -- wallpaper: atrás de tudo (ZIndex 0), escurecido para o texto continuar legível
+    local wall = Instance.new("ImageLabel") wall.Name = "Wallpaper" wall.Size = UDim2.new(1, 0, 1, 0) wall.ZIndex = 0
+    wall.BackgroundTransparency = 1 wall.ScaleType = Enum.ScaleType.Crop wall.ImageColor3 = Color3.fromRGB(150, 150, 160)
+    wall.ImageTransparency = 0.15 wall.Parent = win corner(wall, 14)
+
+    -- barra lateral
+    local side = Instance.new("Frame") side.Size = UDim2.new(0, SIDE, 1, 0) side.BackgroundColor3 = SB
+    side.BorderSizePixel = 0 side.Parent = win corner(side, 14)
+    local sideFill = Instance.new("Frame") sideFill.Size = UDim2.new(0, 14, 1, 0) sideFill.Position = UDim2.new(1, -14, 0, 0)
+    sideFill.BackgroundColor3 = SB sideFill.BorderSizePixel = 0 sideFill.Parent = side
+    local sideLine = Instance.new("Frame") sideLine.Size = UDim2.new(0, 1, 1, 0) sideLine.Position = UDim2.new(1, 0, 0, 0)
+    sideLine.BackgroundColor3 = BR sideLine.BorderSizePixel = 0 sideLine.Parent = side
+
+    local function paintWallpaper()
+        local id = settings.wallpaper
+        local on = id ~= ""
+        wall.Visible = on
+        wall.Image = on and ("rbxassetid://" .. id) or ""
+        -- A opacidade escolhida afeta o menu inteiro, inclusive com wallpaper.
+        -- Com wallpaper, a imagem substitui o fundo; o painel continua à frente.
+        win.BackgroundTransparency = on and 1 or settings.cardAlpha / 100
+        side.BackgroundTransparency = settings.cardAlpha / 100
+        sideFill.BackgroundTransparency = side.BackgroundTransparency
+        sideFill.Visible = not on
+    end
+    paintWallpaper()
+
+    local brand = Instance.new("Frame") brand.Size = UDim2.new(1, 0, 0, 60) brand.BackgroundTransparency = 1 brand.Parent = side
+    local logo = Instance.new("ImageLabel") logo.Size = UDim2.new(0, 34, 0, 34) logo.Position = UDim2.new(0, 12, 0, 13)
+    logo.BackgroundColor3 = PN logo.Image = HUB_ICON logo.ScaleType = Enum.ScaleType.Fit logo.Parent = brand corner(logo, 9)
+    local bt = txt(brand, HUB_NAME, 14, WH, Enum.Font.GothamBlack) bt.Size = UDim2.new(1, -58, 0, 16) bt.Position = UDim2.new(0, 54, 0, 14)
+    local bs = txt(brand, "v2.3", 10, SU, Enum.Font.Gotham) bs.Size = UDim2.new(1, -58, 0, 14) bs.Position = UDim2.new(0, 54, 0, 31)
+    onAccent(function() bs.TextColor3 = ACCENT end)
+
+    -- perfil + sair no rodapé da barra lateral
+    local prof = Instance.new("Frame") prof.Size = UDim2.new(1, -16, 0, 104) prof.Position = UDim2.new(0, 8, 1, -112)
+    prof.BackgroundColor3 = PN prof.Parent = side corner(prof, 10) glass(prof)
+    avatarImage(prof, UDim2.new(0, 30, 0, 30), UDim2.new(0, 10, 0, 10))
+    local pn = txt(prof, lp.DisplayName, 12, WH, Enum.Font.GothamBold) pn.Size = UDim2.new(1, -54, 0, 14)
+    pn.Position = UDim2.new(0, 48, 0, 10) pn.TextTruncate = Enum.TextTruncate.AtEnd
+    local pu = txt(prof, "@" .. lp.Name, 10, SU, Enum.Font.Gotham)
+    pu.Size = UDim2.new(1, -54, 0, 12) pu.Position = UDim2.new(0, 48, 0, 26) pu.TextTruncate = Enum.TextTruncate.AtEnd
+    local pe = txt(prof, "", 10, SU, Enum.Font.GothamBold) pe.Size = UDim2.new(1, -20, 0, 12) pe.Position = UDim2.new(0, 10, 0, 46)
+    local logout = Instance.new("TextButton") logout.Size = UDim2.new(1, -20, 0, 30) logout.Position = UDim2.new(0, 10, 1, -40)
+    logout.BackgroundColor3 = OFF logout.Text = "Desinjetar" logout.TextColor3 = WH
+    logout.TextSize = 11 logout.Font = Enum.Font.GothamBold logout.AutoButtonColor = false logout.Parent = prof corner(logout, 8)
+    hover(logout, OFF, RD)
+
+    -- área de conteúdo
+    local body = Instance.new("Frame") body.Size = UDim2.new(1, -SIDE, 1, 0) body.Position = UDim2.new(0, SIDE, 0, 0)
+    body.BackgroundTransparency = 1 body.Parent = win
+    local header = Instance.new("Frame") header.Size = UDim2.new(1, 0, 0, 60) header.BackgroundTransparency = 1 header.Parent = body
+    local pageTitle = txt(header, "", 17, WH, Enum.Font.GothamBold) pageTitle.Size = UDim2.new(1, -200, 0, 20) pageTitle.Position = UDim2.new(0, 18, 0, 12)
+    local pageSub = txt(header, "", 10, SU, Enum.Font.Gotham) pageSub.Size = UDim2.new(1, -200, 0, 14) pageSub.Position = UDim2.new(0, 18, 0, 34)
+    local hdrLine = Instance.new("Frame") hdrLine.Size = UDim2.new(1, -36, 0, 1) hdrLine.Position = UDim2.new(0, 18, 1, -1)
+    hdrLine.BackgroundColor3 = BR hdrLine.BorderSizePixel = 0 hdrLine.Parent = header
+
+    local hideBtn = Instance.new("TextButton") hideBtn.Size = UDim2.new(0, 28, 0, 28) hideBtn.Position = UDim2.new(1, -44, 0, 16)
+    hideBtn.BackgroundColor3 = OFF hideBtn.Text = "—" hideBtn.TextColor3 = WH hideBtn.TextSize = 12
+    hideBtn.Font = Enum.Font.GothamBold hideBtn.AutoButtonColor = false hideBtn.Parent = header corner(hideBtn, 8)
+    hover(hideBtn, OFF, PN2)
+
+    local pillF = Instance.new("Frame") pillF.AnchorPoint = Vector2.new(1, 0) pillF.Size = UDim2.new(0, 0, 0, 28)
+    pillF.AutomaticSize = Enum.AutomaticSize.X pillF.Position = UDim2.new(1, -52, 0, 16) pillF.BackgroundColor3 = PN
+    pillF.Parent = header corner(pillF, 14) glass(pillF)
+    do
+        local pp = Instance.new("UIPadding") pp.PaddingLeft = UDim.new(0, 10) pp.PaddingRight = UDim.new(0, 12) pp.Parent = pillF
+        local pl = Instance.new("UIListLayout") pl.FillDirection = Enum.FillDirection.Horizontal pl.Padding = UDim.new(0, 7)
+        pl.VerticalAlignment = Enum.VerticalAlignment.Center pl.Parent = pillF
+    end
+    local pillDot = Instance.new("Frame") pillDot.Size = UDim2.new(0, 8, 0, 8) pillDot.Parent = pillF corner(pillDot, 4)
+    local pillT = txt(pillF, "", 11, TX, Enum.Font.GothamBold) pillT.Size = UDim2.new(0, 0, 1, 0) pillT.AutomaticSize = Enum.AutomaticSize.X
+
+    -- Exibe PING REAL medido pelo Roblox e configuração de atraso separadamente.
+    -- O atraso de entrada pode não aparecer no GetNetworkPing(), que mede a rede isolada.
+    local netLagHud = Instance.new("Frame")
+    netLagHud.Name = "GotiNetworkStatsHUD"
+    netLagHud.Size = UDim2.new(0, 226, 0, 48)
+    netLagHud.Position = UDim2.new(1, -240, 0, 48)
+    netLagHud.BackgroundColor3 = PN
+    netLagHud.Parent = sg
+    corner(netLagHud, 8)
+    local netLagStroke = stroke(netLagHud, BR)
+    glass(netLagHud)
+    local netLagText = txt(netLagHud, "", 11, WH, Enum.Font.GothamBold)
+    netLagText.Size = UDim2.new(1, -14, 1, -6)
+    netLagText.Position = UDim2.new(0, 7, 0, 3)
+    netLagText.TextXAlignment = Enum.TextXAlignment.Center
+    netLagText.TextWrapped = true
+    local function updateNetLagHud()
+        if not netLagHud.Parent then return end
+        netLagHud.Visible = cfg.netLagOn
+        local ok, seconds = pcall(function() return lp:GetNetworkPing() end)
+        local real = ok and type(seconds) == "number" and (tostring(math.floor(seconds * 1000 + 0.5)) .. " ms") or "indisponível"
+        local applied = cfg.netLagMs
+        netLagText.Text = "PING MEDIDO: " .. real .. "\nAtraso recebido: +" .. tostring(applied) .. " ms"
+    end
+    onAccent(function() netLagStroke.Color = ACCENT end)
+    updateNetLagHud()
+    local lastNetLagHudUpdate = 0
+    track(RS.Heartbeat:Connect(function(dt)
+        lastNetLagHudUpdate = lastNetLagHudUpdate + dt
+        if lastNetLagHudUpdate < 0.6 then return end
+        lastNetLagHudUpdate = 0
+        updateNetLagHud()
+    end))
+    mainUI = {win = win, netLagHud = netLagHud}
+
+    -- esconder: sem botão flutuante; o menu volta pela tecla de menu
+    local menuOpen = true
+    local function setMenuVisible(v)
+        if not v and settings.menuKey == "None" then
+            toast("Defina uma tecla de menu em Ajustes antes de esconder.", "warn")
+            return
+        end
+        menuOpen = v
+        if v then
+            win.Visible = true scale.Scale = 0.94 tween(scale, {Scale = 1}, 0.18)
+        else
+            tween(scale, {Scale = 0.94}, 0.12)
+            task.delay(0.12, function() if not menuOpen and win.Parent then win.Visible = false end end)
+            toast("Menu escondido. Aperte " .. settings.menuKey .. " para abrir.")
+        end
+    end
+    track(hideBtn.MouseButton1Click:Connect(function() setMenuVisible(false) end))
+    makeDraggable(header, win)
+    makeDraggable(brand, win)
+
+    -- páginas
+    local pages, navs, currentTab = {}, {}, nil
+    local function refreshTabs()
+        for n, nv in pairs(navs) do
+            local active = n == currentTab
+            nv.btn.BackgroundColor3 = active and PN or SB
+            nv.label.TextColor3 = active and WH or SU
+            nv.ind.Visible = active
+            nv.ind.BackgroundColor3 = ACCENT
+        end
+    end
+    onAccent(refreshTabs)
+    local function selectTab(name)
+        currentTab = name
+        for n, pg in pairs(pages) do pg.Visible = (n == name) end
+        pageTitle.Text = navs[name].title pageSub.Text = navs[name].sub
+        refreshTabs()
+    end
+    local navIdx = 0
+    local function makePage(name, title, sub)
+        navIdx = navIdx + 1
+        local b = Instance.new("TextButton") b.Size = UDim2.new(1, -16, 0, 34)
+        b.Position = UDim2.new(0, 8, 0, 64 + (navIdx - 1) * 38) b.BackgroundColor3 = SB b.AutoButtonColor = false
+        b.Text = "" b.Parent = side corner(b, 8)
+        local ind = Instance.new("Frame") ind.Size = UDim2.new(0, 3, 0, 16) ind.Position = UDim2.new(0, 0, 0.5, -8)
+        ind.BorderSizePixel = 0 ind.Visible = false ind.Parent = b corner(ind, 2)
+        local l = txt(b, name, 12, SU, Enum.Font.GothamBold) l.Size = UDim2.new(1, -24, 1, 0) l.Position = UDim2.new(0, 16, 0, 0)
+        local pg = Instance.new("ScrollingFrame") pg.Size = UDim2.new(1, 0, 1, -60) pg.Position = UDim2.new(0, 0, 0, 60)
+        pg.BackgroundTransparency = 1 pg.BorderSizePixel = 0 pg.ScrollBarThickness = 3 pg.ScrollBarImageColor3 = BR
+        pg.CanvasSize = UDim2.new() pg.AutomaticCanvasSize = Enum.AutomaticSize.Y pg.Visible = false pg.Parent = body
+        local ll = Instance.new("UIListLayout") ll.Padding = UDim.new(0, 7) ll.SortOrder = Enum.SortOrder.LayoutOrder ll.Parent = pg
+        local pd = Instance.new("UIPadding") pd.PaddingTop = UDim.new(0, 6) pd.PaddingBottom = UDim.new(0, 14)
+        pd.PaddingLeft = UDim.new(0, 18) pd.PaddingRight = UDim.new(0, 18) pd.Parent = pg
+        pages[name] = pg
+        navs[name] = {btn = b, label = l, ind = ind, title = title, sub = sub}
+        hover(b, SB, PN2, function() return currentTab == name end)
+        track(b.MouseButton1Click:Connect(function() selectTab(name) end))
+        return pg
+    end
+
+    local pgCombat = makePage("Combate", "Combate", "Ball Reach e burst temporário de hitbox")
+    local pgAssist = makePage("Auxílio", "Auxílio", "Auto-Click e Air Helper")
+    local pgVisual = makePage("Visual", "Visual", "Dispositivo, atraso de rede, FPS, sky e gráficos")
+    local pgCfg = makePage("Configs", "Configs", "Salvar, carregar e restaurar")
+    local pgSet = makePage("Ajustes", "Ajustes", "Aparência, atalhos e script")
+
+    -- status no cabeçalho
+    local lastUp = 0
+    track(RS.Heartbeat:Connect(function()
+        local t = os.clock()
+        if t - lastUp >= 0.2 then
+            lastUp = t
+            local nb, h = nearest(), hrp()
+            local d = (nb and h) and string.format("%.1f", (h.Position - nb.Position).Magnitude) or "—"
+            local s = burstActive and ("BURST " .. curSize()) or (cfg.reachOn and ("Reach " .. cfg.reach) or "Reach OFF")
+            pillT.Text = s .. "   •   Bola " .. d
+            pillDot.BackgroundColor3 = reachEnabled() and ACCENT or OFF
+        end
+    end))
+
+    ------------------------------------------------ Combate
+    local ui = {}
+    section(pgCombat, "Ball Reach")
+    ui.reach = toggle(pgCombat, "Ball Reach", "Aumenta a hitbox da bola", cfg.reachOn, setReach, "keyReach")
+    slider(pgCombat, "Tamanho", 2.25, 25, cfg.reach, 2, function(v) cfg.reach = v end)
+    toggle(pgCombat, "Mostrar hitbox", "Desligue para esconder o contorno", cfg.hbShow, function(v) cfg.hbShow = v end)
+    toggle(pgCombat, "Colisão da bola (tamanho normal)", "Colisor invisível ancorado, igual ao script antigo", cfg.ballCollision, function(v) cfg.ballCollision = v end)
+    noteCard(pgCombat, "Ligado: a cópia invisível da bola colide no tamanho ORIGINAL (método do HitboxPro antigo). A hitbox aumentada NÃO colide. Desligado: a cópia também não colide. Ao desligar o Reach, as propriedades originais da bola são restauradas.")
+
+    section(pgCombat, "Charge Speed")
+    ui.charge = toggle(pgCombat, "Charge Speed", "Velocidade de caminhada do personagem (sem clicar)", cfg.chargeOn, setChargeSpeed, "keyCharge")
+    slider(pgCombat, "Velocidade de caminhada (22–27)", 22, 27, cfg.chargeSpeed, 0, function(v) cfg.chargeSpeed = v end)
+    noteCard(pgCombat, "Define a velocidade de caminhada do personagem de 22 a 27 enquanto a opção estiver ligada, sem precisar segurar o mouse.")
+
+    section(pgCombat, "Burst de hitbox (temporário)")
+    slider(pgCombat, "Tamanho do burst", 2.25, 40, cfg.burstSize, 2, function(v) cfg.burstSize = v end)
+    slider(pgCombat, "Duração (s)", 0.5, 15, cfg.burstTime, 1, function(v) cfg.burstTime = v end)
+    button(pgCombat, "Ativar burst agora", nil, function()
+        startBurst() toast("Burst ativo: " .. cfg.burstSize .. " por " .. cfg.burstTime .. "s")
+    end)
+
+    ------------------------------------------------ Auxílio
+    section(pgAssist, "Auto-Click")
+    ui.auto = toggle(pgAssist, "Auto-Click", "VirtualInputManager quando a bola está perto", cfg.autoOn, setAuto, "keyAuto")
+    slider(pgAssist, "Distância", 2, 25, cfg.autoDist, 2, function(v) cfg.autoDist = v end)
+    slider(pgAssist, "Hold (s)", 0.05, 1, cfg.hold, 2, function(v) cfg.hold = v end)
+    slider(pgAssist, "Intervalo (s)", 0.05, 2, cfg.interval, 2, function(v) cfg.interval = v end)
+
+    section(pgAssist, "Air Helper")
+    ui.air = toggle(pgAssist, "Air Helper", "Plataforma invisível, colide só no ar", cfg.airOn, setAir, "keyAir")
+    toggle(pgAssist, "Mostrar hitbox do Air", "Deixa a plataforma do Air Helper visível", cfg.airShow, function(v) cfg.airShow = v end)
+    slider(pgAssist, "Tamanho", 3, 30, cfg.airSize, 2, function(v) cfg.airSize = v end)
+    noteCard(pgAssist, "A plataforma colide enquanto você pula ou cai, independentemente da altura da bola.")
+
+    ------------------------------------------------ Visual
+    do
+        section(pgVisual, "Dispositivo (identificação personalizada)")
+        noteCard(pgVisual, "Escolha como quer ser identificado nos elementos personalizados. Isso NÃO altera sua plataforma real no Roblox e NÃO engana servidores de outros jogos.")
+        local devContainer = Instance.new("Frame")
+        devContainer.Size = UDim2.new(1, 0, 0, 0)
+        devContainer.AutomaticSize = Enum.AutomaticSize.Y
+        devContainer.BackgroundTransparency = 1
+        devContainer.Parent = pgVisual
+        local devLayout = Instance.new("UIGridLayout")
+        devLayout.CellSize = UDim2.new(0.3333, -6, 0, 36)
+        devLayout.CellPadding = UDim2.new(0, 8, 0, 8)
+        devLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        devLayout.Parent = devContainer
+        local devButtons = {}
+        local devStatus = noteCard(pgVisual, "")
+        local function paintDevices()
+            for _, item in ipairs(devButtons) do
+                local selected = item.value == settings.deviceChoice
+                item.button.BackgroundColor3 = selected and ACCENT or PN2
+                item.button.TextColor3 = selected and BG or WH
+            end
+        end
+        local function updateDeviceStatus()
+            local onServer, msg = publishDeviceChoice()
+            devStatus.Text = "Selecionado: " .. settings.deviceChoice .. ". " .. msg
+            devStatus.TextColor3 = onServer and ACCENT or SU
+        end
+        for idx, dev in ipairs(DEVICE_OPTIONS) do
+            local b = Instance.new("TextButton")
+            b.Text = dev
+            b.LayoutOrder = idx
+            b.TextSize = 12
+            b.Font = Enum.Font.GothamBold
+            b.AutoButtonColor = false
+            b.Parent = devContainer
+            corner(b, 8)
+            devButtons[#devButtons + 1] = {value = dev, button = b}
+            track(b.MouseButton1Click:Connect(function()
+                settings.deviceChoice = dev
+                saveSettings()
+                paintDevices()
+                updateDeviceStatus()
+                toast("Identificação escolhida: " .. dev)
+            end))
+        end
+        onAccent(paintDevices)
+        -- Sincroniza depois que o painel está pronto. Só há efeito no servidor se
+        -- o dono do jogo instalar o script de integração correspondente.
+        updateDeviceStatus()
+        track(ReplicatedStorage.ChildAdded:Connect(function(ch)
+            if ch.Name == DEVICE_REMOTE_NAME and ch:IsA("RemoteEvent") then
+                task.defer(function()
+                    if alive and devStatus.Parent then updateDeviceStatus() end
+                end)
+            end
+        end))
+    end
+
+    do
+        section(pgVisual, "Usuários do Goti Hub neste servidor")
+        noteCard(pgVisual, "Lista opcional: jogadores que ativaram 'Compartilhar presença' neste servidor. Precisa do GotiHub_Presence_Server instalado pelo dono do jogo. Não detecta scripts privados nem comprova qual código cada jogador está usando.")
+        local onlineStatus = noteCard(pgVisual, "Presença desligada. Ninguém recebe seu nome pelo hub.")
+        local onlineRoster = noteCard(pgVisual, "Outros participantes: —")
+        local onlineOn = false
+        local onlineRemote = nil
+        local onlineConnection = nil
+        local lastHeartbeat = 0
+        local function setOnlineStatus(msg, good)
+            onlineStatus.Text = msg
+            onlineStatus.TextColor3 = good and ACCENT or WARN
+        end
+        local function updateOnlineRoster(raw)
+            if not onlineOn or type(raw) ~= "table" then return end
+            local found, count = {}, 0
+            for _, record in ipairs(raw) do
+                if type(record) == "table" and type(record.userId) == "number"
+                    and type(record.name) == "string" and record.userId ~= lp.UserId then
+                    count = count + 1
+                    if #found < 20 then found[#found + 1] = "@" .. record.name end
+                end
+            end
+            onlineRoster.Text = count == 0 and "Nenhum outro participante compartilhou presença."
+                or ("Participantes (" .. count .. "): " .. table.concat(found, ", ")
+                    .. (count > 20 and " …" or ""))
+            onlineRoster.TextColor3 = count > 0 and ACCENT or SU
+        end
+        local function bindOnlineRemote()
+            local remote = ReplicatedStorage:FindFirstChild(PRESENCE_REMOTE)
+            if not (remote and remote:IsA("RemoteEvent")) then
+                setOnlineStatus("Sem integração do servidor. Instale GotiHub_Presence_Server no seu jogo.", false)
+                onlineRoster.Text = "Lista indisponível neste servidor."
+                return false
+            end
+            if onlineConnection then onlineConnection:Disconnect() onlineConnection = nil end
+            onlineRemote = remote
+            presenceEvent = remote
+            onlineConnection = track(remote.OnClientEvent:Connect(function(action, roster)
+                if action == "roster" then
+                    updateOnlineRoster(roster)
+                    if onlineOn then setOnlineStatus("Compartilhando presença neste servidor.", true) end
+                end
+            end))
+            presenceJoined = true
+            pcall(function() remote:FireServer("join") end)
+            setOnlineStatus("Solicitando lista ao servidor...", true)
+            return true
+        end
+        toggle(pgVisual, "Compartilhar presença", "Visível para quem optar por participar", false, function(v)
+            onlineOn = v
+            if v then
+                bindOnlineRemote()
+            else
+                leavePresence()
+                onlineRemote = nil
+                onlineRoster.Text = "Outros participantes: —"
+                setOnlineStatus("Presença desligada.", true)
+            end
+        end)
+        track(ReplicatedStorage.ChildAdded:Connect(function(ch)
+            if onlineOn and ch.Name == PRESENCE_REMOTE and ch:IsA("RemoteEvent") then
+                bindOnlineRemote()
+            end
+        end))
+        track(RS.Heartbeat:Connect(function(dt)
+            if not onlineOn then return end
+            lastHeartbeat = lastHeartbeat + dt
+            if lastHeartbeat < 15 then return end
+            lastHeartbeat = 0
+            if not (onlineRemote and onlineRemote.Parent) then
+                bindOnlineRemote()
+            else
+                pcall(function() onlineRemote:FireServer("heartbeat") end)
+            end
+        end))
+        button(pgVisual, "Atualizar participantes", nil, function()
+            if not onlineOn then
+                toast("Ative 'Compartilhar presença' primeiro.", "warn")
+            elseif onlineRemote and onlineRemote.Parent then
+                pcall(function() onlineRemote:FireServer("request") end)
+            else
+                bindOnlineRemote()
+            end
+        end)
+    end
+
+    do
+        section(pgVisual, "Rede / restaurar MS")
+        local msSlider
+        local msStatus = noteCard(pgVisual,
+            startupNetworkRestored and "Sem atraso artificial (0 ms)." or startupNetworkMessage)
+        msStatus.TextColor3 = startupNetworkRestored and ACCENT or WARN
+
+        -- Este botão funciona independentemente de o simulador de atraso estar ligado.
+        button(pgVisual, "Restaurar MS padrão (0 ms extra)", nil, function()
+            local ok, msg = restoreNetworkDefaults()
+            if ui.netLag then ui.netLag.set(false, true) end
+            if msSlider then msSlider.set(0, false) end
+            msStatus.Text = msg
+            msStatus.TextColor3 = ok and ACCENT or WARN
+            updateNetLagHud()
+            toast(msg, ok and "ok" or "warn")
+        end)
+
+        ui.netLag = toggle(pgVisual, "Simular atraso recebido", "Opcional: atraso manual nas atualizações do servidor", false, function(v)
+            cfg.netLagOn = v
+            local ok, msg = applyReplicationLag(v)
+            if not ok then
+                cfg.netLagOn = false
+                settings.netLagOn = false
+                if ui.netLag then ui.netLag.set(false, true) end
+                toast("Não foi possível ajustar replicação: " .. tostring(msg), "warn")
+            else
+                settings.netLagOn = false -- nunca ativar sozinho ao executar novamente
+                toast(msg)
+            end
+            saveSettings()
+            updateNetLagHud()
+            msStatus.Text = msg
+            msStatus.TextColor3 = ok and ACCENT or WARN
+        end)
+
+        msSlider = slider(pgVisual, "Atraso adicional (ms)", 0, 999, 0, 0, function(v)
+            cfg.netLagMs = v
+            settings.netLagMs = v
+            if cfg.netLagOn then
+                local ok, msg = applyReplicationLag(true)
+                if not ok then
+                    restoreNetworkDefaults()
+                    if ui.netLag then ui.netLag.set(false, true) end
+                    toast("Falha ao aplicar atraso: " .. tostring(msg), "warn")
+                end
+            end
+            -- O valor manual pode ser guardado, mas o efeito nunca é reativado no login.
+            saveSettings()
+            updateNetLagHud()
+        end)
+
+        noteCard(pgVisual, "Restaurar MS padrão remove o atraso EXTRA criado pelo hub (IncomingReplicationLag = 0). Não altera o ping físico do seu provedor. O antigo MS INF foi removido e não volta por configs salvas.")
+
+        local fpsTarget = math.clamp((fpsPersisted and fpsPersisted > 0 and fpsPersisted) or settings.fpsManualTarget or 144, 30, 5000)
+        local fpsOn = fpsPersisted ~= nil and fpsPersistSuccess
+        local fpsInfOn = fpsOn and fpsPersisted == 0
+        local flagStatus
+        local function setFlagStatus(msg, good)
+            if flagStatus then
+                flagStatus.Text = msg
+                flagStatus.TextColor3 = good and ACCENT or WARN
+            end
+        end
+        section(pgVisual, "Desbloquear FPS")
+        local fpsToggle, fpsInfToggle
+        fpsToggle = toggle(pgVisual, "Desbloquear FPS", "Aplica valor manual ou modo FPS INF", fpsOn, function(v)
+            fpsOn = v
+            if v then
+                local ok, msg = applyFPS(fpsInfOn and 0 or fpsTarget)
+                setFlagStatus(msg, ok)
+                if not ok then
+                    fpsOn = false
+                    toast(msg, "warn")
+                    task.defer(function() fpsToggle.set(false, true) end)
+                end
+            else
+                fpsInfOn = false
+                if fpsInfToggle then fpsInfToggle.set(false, true) end
+                local restored = restoreFPS(true)
+                setFlagStatus(restored and "FPS anterior restaurado" or "FPS desativado; limite anterior desconhecido", restored)
+            end
+        end)
+        slider(pgVisual, "FPS alvo (30 a 5000)", 30, 5000, fpsTarget, 0, function(v)
+            fpsTarget = v
+            settings.fpsManualTarget = v
+            saveSettings()
+            if fpsOn and not fpsInfOn then
+                local ok, msg = applyFPS(v)
+                setFlagStatus(msg, ok)
+            end
+        end)
+        fpsInfToggle = toggle(pgVisual, "FPS INF (sem limite)", "Tenta setfpscap(0), com fallback se disponível", fpsInfOn, function(v)
+            fpsInfOn = v
+            if v then
+                local ok, msg = applyFPS(0)
+                setFlagStatus(msg, ok)
+                if ok then
+                    fpsOn = true
+                    fpsToggle.set(true, true)
+                else
+                    fpsInfOn = false
+                    fpsInfToggle.set(false, true)
+                    toast(msg, "warn")
+                    if fpsOn then
+                        local okManual, msgManual = applyFPS(fpsTarget)
+                        setFlagStatus(msgManual, okManual)
+                    else
+                        restoreFPS(true)
+                    end
+                end
+            elseif fpsOn then
+                local ok, msg = applyFPS(fpsTarget)
+                setFlagStatus(msg, ok)
+                if not ok then toast(msg, "warn") end
+            end
+        end)
+        flagStatus = noteCard(pgVisual, fpsPersisted and fpsPersistMessage or "FPS desativado. Ative para testar.")
+        if fpsPersisted then flagStatus.TextColor3 = fpsPersistSuccess and ACCENT or WARN end
+        noteCard(pgVisual, "Digite valores como 999, 2000, 2k ou 5000 na caixa do slider. FPS INF exige suporte do executor; o FPS real depende do PC. Um monitor de 75 Hz não passa a exibir mais de 75 quadros distintos por segundo.")
+
+        section(pgVisual, "Sky")
+        local skySel = "orig"
+        local skyList = {{key = "orig", name = "Original do jogo"}}
+        for _, e in ipairs(SKIES) do skyList[#skyList + 1] = {key = e.key, name = e.name} end
+        local skyBtns = {}
+        local skyStatus
+        local function paintSky()
+            for k, b in pairs(skyBtns) do
+                local active = k == skySel
+                b.BackgroundColor3 = active and ACCENT or PN
+                b.TextColor3 = active and BG or TX
+            end
+        end
+        local grid = Instance.new("Frame") grid.Size = UDim2.new(1, 0, 0, 0) grid.AutomaticSize = Enum.AutomaticSize.Y
+        grid.BackgroundTransparency = 1 grid.Parent = pgVisual
+        local gl = Instance.new("UIGridLayout") gl.CellSize = UDim2.new(0.5, -4, 0, 34) gl.CellPadding = UDim2.new(0, 8, 0, 8)
+        gl.SortOrder = Enum.SortOrder.LayoutOrder gl.Parent = grid
+        for idx, item in ipairs(skyList) do
+            local b = Instance.new("TextButton") b.Text = item.name b.TextSize = 11 b.LayoutOrder = idx
+            b.Font = Enum.Font.GothamBold b.AutoButtonColor = false b.TextTruncate = Enum.TextTruncate.AtEnd
+            b.Parent = grid corner(b, 9)
+            skyBtns[item.key] = b
+            track(b.MouseButton1Click:Connect(function()
+                skySel = item.key paintSky()
+                local ok, msg = selectSky(item.key)
+                skyStatus.Text = msg
+                skyStatus.TextColor3 = ok and ACCENT or WARN
+            end))
+        end
+        onAccent(paintSky)
+        skyStatus = noteCard(pgVisual, "Nenhuma sky trocada ainda.")
+
+        section(pgVisual, "Jogo mais limpo")
+        local cleanStatus
+        local function cleanToggle(name, desc, fn)
+            toggle(pgVisual, name, desc, false, function(v)
+                local ok = fn(v)
+                cleanStatus.Text = name .. (v and " ligado" or " desligado") .. (ok and "" or " (falhou neste executor)")
+                cleanStatus.TextColor3 = ok and ACCENT or WARN
+            end)
+        end
+        cleanToggle("Sem sombras", "Lighting.GlobalShadows desligado", setShadows)
+        cleanToggle("Sem efeitos de tela e neblina", "Bloom, blur, cor, atmosfera e neblina", setFx)
+        cleanToggle("Sem partículas", "Desliga partículas, trails, beams e fogo", setParticles)
+        cleanToggle("Sem grama do terreno", "Terrain.Decoration desligado", setTerrain)
+        cleanToggle("Mundo cinza e liso", "Deixa parts e meshes cinza, sem textura e com material liso", setGrayWorld)
+        cleanToggle("Gráficos mínimos", "QualityLevel no nível 1", setQuality)
+        cleanStatus = noteCard(pgVisual, "Tudo é restaurado ao desligar ou desinjetar.")
+    end
+
+    ------------------------------------------------ Configs
+    do
+        section(pgCfg, "Salvar / carregar por nome")
+        local nameBox = input(pgCfg, "Nome da config (ex.: rankeada)", "")
+        local row = Instance.new("Frame") row.Size = UDim2.new(1, 0, 0, 36) row.BackgroundTransparency = 1 row.Parent = pgCfg
+        local rl = Instance.new("UIListLayout") rl.FillDirection = Enum.FillDirection.Horizontal rl.Padding = UDim.new(0, 8)
+        rl.SortOrder = Enum.SortOrder.LayoutOrder rl.Parent = row
+        local cfgStatus
+        local function setCfgStatus(msg, good)
+            cfgStatus.Text = msg cfgStatus.TextColor3 = good and ACCENT or WARN
+            toast(msg, good and "ok" or "warn")
+        end
+        local function rowButton(text, color, order, cb)
+            local b = Instance.new("TextButton") b.Size = UDim2.new(1 / 3, -6, 1, 0) b.LayoutOrder = order
+            b.Text = text b.TextSize = 12 b.TextColor3 = WH b.Font = Enum.Font.GothamBold b.Parent = row corner(b, 10)
+            if color then b.BackgroundColor3 = color else onAccent(function() b.BackgroundColor3 = ACCENT b.TextColor3 = BG end) end
+            track(b.MouseButton1Click:Connect(cb))
+            return b
+        end
+
+        section(pgCfg, "Configs salvas (clique para selecionar)")
+        local list = Instance.new("Frame") list.Size = UDim2.new(1, 0, 0, 0) list.AutomaticSize = Enum.AutomaticSize.Y
+        list.BackgroundTransparency = 1 list.Parent = pgCfg
+        local lg = Instance.new("UIGridLayout") lg.CellSize = UDim2.new(0.5, -4, 0, 32) lg.CellPadding = UDim2.new(0, 8, 0, 8)
+        lg.SortOrder = Enum.SortOrder.LayoutOrder lg.Parent = list
+        local emptyNote
+        local function refreshList()
+            for _, ch in ipairs(list:GetChildren()) do
+                if ch:IsA("TextButton") then ch:Destroy() end
+            end
+            local names = configNames()
+            for i, n in ipairs(names) do
+                local b = Instance.new("TextButton") b.Text = n b.TextSize = 11 b.LayoutOrder = i b.Font = Enum.Font.GothamBold
+                b.TextColor3 = TX b.BackgroundColor3 = PN b.AutoButtonColor = false b.TextTruncate = Enum.TextTruncate.AtEnd
+                b.Parent = list corner(b, 9)
+                hover(b, PN, PN2)
+                track(b.MouseButton1Click:Connect(function() nameBox.Text = n end))
+            end
+            if emptyNote then
+                emptyNote.Text = #names == 0 and "Nenhuma config salva ainda." or (#names .. " config(s) salva(s).")
+            end
+        end
+
+        rowButton("Salvar", nil, 1, function()
+            local ok, msg = saveConfig(nameBox.Text)
+            setCfgStatus(msg, ok)
+            if ok then refreshList() end
+        end)
+        rowButton("Carregar", OFF, 2, function()
+            local name = validCfgName(nameBox.Text)
+            local d = name and loadConfigs()[name]
+            if type(d) ~= "table" then setCfgStatus("Config não encontrada.", false) return end
+            rebuildMain(function() return applyConfigData(d) end, "Config carregada: " .. name)
+        end)
+        rowButton("Excluir", RD, 3, function()
+            local ok, msg = deleteConfig(nameBox.Text)
+            setCfgStatus(msg, ok)
+            if ok then nameBox.Text = "" refreshList() end
+        end)
+        emptyNote = noteCard(pgCfg, "")
+        cfgStatus = noteCard(pgCfg, hasFS and ("Configs ficam em " .. CFG_SAVE .. ". Salva: sliders, toggles, cor, atalhos e FPS.")
+            or "writefile/readfile indisponíveis: configs não podem ser salvas.")
+        refreshList()
+
+        section(pgCfg, "Restaurar")
+        local armed = false
+        local restoreBtn
+        restoreBtn = button(pgCfg, "Restaurar hub por inteiro (padrão)", OFF, function()
+            if not armed then
+                armed = true
+                restoreBtn.Text = "Clique de novo para confirmar"
+                restoreBtn.BackgroundColor3 = WARN
+                task.delay(3, function()
+                    if restoreBtn.Parent and armed then
+                        armed = false restoreBtn.Text = "Restaurar hub por inteiro (padrão)" restoreBtn.BackgroundColor3 = OFF
+                    end
+                end)
+                return
+            end
+            armed = false
+            rebuildMain(function() resetToDefaults() return {} end, "Hub restaurado para o padrão")
+        end)
+        noteCard(pgCfg, "Restaurar desliga todas as funções, desfaz sky e gráficos e volta sliders, cor, atalhos e FPS ao padrão. As configs salvas não são apagadas.")
+    end
+
+    ------------------------------------------------ Ajustes
+    local function parseHex(s)
+        local r, g, b = tostring(s):match("^%s*#?(%x%x)(%x%x)(%x%x)%s*$")
+        if not r then return nil end
+        return Color3.fromRGB(tonumber(r, 16), tonumber(g, 16), tonumber(b, 16))
+    end
+    local hexBox
+    local function applyAccent(c)
+        setAccent(c)
+        local r, g, b = math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)
+        settings.accent = {r, g, b}
+        if hexBox then hexBox.Text = string.format("#%02X%02X%02X", r, g, b) end
+        saveSettings()
+    end
+
+    section(pgSet, "Aparência")
+    do
+        local sw = card(pgSet, 46)
+        local ll = Instance.new("UIListLayout") ll.FillDirection = Enum.FillDirection.Horizontal ll.Padding = UDim.new(0, 8)
+        ll.VerticalAlignment = Enum.VerticalAlignment.Center ll.Parent = sw
+        local pd = Instance.new("UIPadding") pd.PaddingLeft = UDim.new(0, 12) pd.Parent = sw
+        local palette = {
+            Color3.fromRGB(0, 215, 100), Color3.fromRGB(0, 150, 255), Color3.fromRGB(150, 90, 255), Color3.fromRGB(255, 80, 160),
+            Color3.fromRGB(235, 70, 70), Color3.fromRGB(255, 150, 40), Color3.fromRGB(240, 210, 50), Color3.fromRGB(0, 220, 220),
+        }
+        local function same(a, b)
+            return math.abs(a.R - b.R) < 0.003 and math.abs(a.G - b.G) < 0.003 and math.abs(a.B - b.B) < 0.003
+        end
+        for _, col in ipairs(palette) do
+            local s = Instance.new("TextButton") s.Size = UDim2.new(0, 26, 0, 26) s.BackgroundColor3 = col s.Text = ""
+            s.AutoButtonColor = false s.Parent = sw corner(s, 13)
+            local ring = stroke(s, WH, 2)
+            onAccent(function() ring.Transparency = same(col, ACCENT) and 0 or 1 end)
+            track(s.MouseButton1Click:Connect(function() applyAccent(col) end))
+        end
+    end
+    hexBox = input(pgSet, "Cor em hexadecimal (ex.: #00D764)",
+        string.format("#%02X%02X%02X", settings.accent[1], settings.accent[2], settings.accent[3]))
+    track(hexBox.FocusLost:Connect(function()
+        local c = parseHex(hexBox.Text)
+        if c then applyAccent(c) else
+            hexBox.Text = string.format("#%02X%02X%02X", settings.accent[1], settings.accent[2], settings.accent[3])
+        end
+    end))
+
+    slider(pgSet, "Opacidade dos painéis (%)", 0, 100, 100 - settings.cardAlpha, 0, function(v)
+        settings.cardAlpha = 100 - v -- Roblox usa transparência internamente; 100% opaco equivale a zero.
+        applyGlass()
+        paintWallpaper()
+        saveSettings()
+    end)
+    noteCard(pgSet, "Abre em 100% de opacidade. 100 = opaco; 0 = transparente. O Wallpaper 1 vem selecionado por padrão.")
+
+    section(pgSet, "Wallpaper")
+    do
+        local wpGrid = Instance.new("Frame") wpGrid.Size = UDim2.new(1, 0, 0, 0) wpGrid.AutomaticSize = Enum.AutomaticSize.Y
+        wpGrid.BackgroundTransparency = 1 wpGrid.Parent = pgSet
+        local wg = Instance.new("UIGridLayout") wg.CellSize = UDim2.new(0.5, -4, 0, 34) wg.CellPadding = UDim2.new(0, 8, 0, 8)
+        wg.SortOrder = Enum.SortOrder.LayoutOrder wg.Parent = wpGrid
+        local wpBtns = {}
+        local customBtn
+        local wpBox, wpStatus
+        local function isPreset(id)
+            for _, w in ipairs(WALLPAPERS) do if w.key == id then return true end end
+            return false
+        end
+        local function paintWpButtons()
+            local cur = settings.wallpaper
+            for _, e in ipairs(wpBtns) do
+                local active = e.key == cur
+                e.btn.BackgroundColor3 = active and ACCENT or PN
+                e.btn.TextColor3 = active and BG or TX
+            end
+            local custom = not isPreset(cur)
+            customBtn.BackgroundColor3 = custom and ACCENT or PN
+            customBtn.TextColor3 = custom and BG or SU
+            customBtn.Text = custom and ("Personalizado: " .. cur) or "Personalizado (cole abaixo)"
+        end
+        local function setWallpaper(id, label)
+            settings.wallpaper = id
+            saveSettings()
+            paintWallpaper()
+            paintWpButtons()
+            wpStatus.Text = id == "" and "Sem wallpaper." or ((label or "Wallpaper") .. " aplicado (Texture ID " .. id .. ").")
+            wpStatus.TextColor3 = ACCENT
+        end
+        for i, w in ipairs(WALLPAPERS) do
+            local b = Instance.new("TextButton") b.Text = w.name b.TextSize = 11 b.LayoutOrder = i b.Font = Enum.Font.GothamBold
+            b.AutoButtonColor = false b.TextTruncate = Enum.TextTruncate.AtEnd b.Parent = wpGrid corner(b, 9)
+            wpBtns[#wpBtns + 1] = {key = w.key, btn = b}
+            track(b.MouseButton1Click:Connect(function() setWallpaper(w.key, w.name) end))
+        end
+        customBtn = Instance.new("TextButton") customBtn.LayoutOrder = #WALLPAPERS + 1 customBtn.TextSize = 11
+        customBtn.Font = Enum.Font.GothamBold customBtn.AutoButtonColor = false customBtn.TextTruncate = Enum.TextTruncate.AtEnd
+        customBtn.Parent = wpGrid corner(customBtn, 9)
+        track(customBtn.MouseButton1Click:Connect(function() wpBox:CaptureFocus() end))
+
+        wpBox = input(pgSet, "Cole um Texture ID e aperte Enter (ex.: 83684308727341)", "")
+        track(wpBox.FocusLost:Connect(function(enterPressed)
+            local raw = trim(wpBox.Text)
+            if raw == "" then return end
+            local id = parseTextureId(raw)
+            if not id then
+                wpStatus.Text = "Texture ID inválido: use só o número (5 a 20 dígitos)."
+                wpStatus.TextColor3 = WARN
+                toast("Texture ID inválido", "warn")
+                return
+            end
+            wpBox.Text = ""
+            setWallpaper(id, "Wallpaper personalizado")
+            toast("Wallpaper trocado: " .. id)
+        end))
+        wpStatus = noteCard(pgSet, settings.wallpaper == "" and "Sem wallpaper." or ("Wallpaper atual: Texture ID " .. settings.wallpaper .. "."))
+        onAccent(paintWpButtons)
+        noteCard(pgSet, "Use o Texture ID (da imagem), não o ID do decal. Se ficar em branco, o ID é de decal ou a imagem ainda está em moderação.")
+    end
+
+    section(pgSet, "Atalhos (Backspace limpa, Esc cancela)")
+    noteCard(pgSet, "Aceita teclado e cliques esquerdo, direito e central. Para Mouse 4/5, configure o botão lateral do mouse para enviar uma tecla (ex.: F13) e vincule essa tecla aqui.")
+    keybind(pgSet, "Mostrar / esconder menu", "menuKey")
+    keybind(pgSet, "Ball Reach", "keyReach")
+    keybind(pgSet, "Charge Speed (caminhada)", "keyCharge")
+    keybind(pgSet, "Burst de hitbox (temporário)", "keyBurst")
+    keybind(pgSet, "Auto-Click", "keyAuto")
+    keybind(pgSet, "Air Helper", "keyAir")
+
+    section(pgSet, "Script")
+    noteCard(pgSet, HUB_NAME .. "  •  " .. HUB_CREDITS)
+    noteCard(pgSet, hasFS and ("Ajustes salvos em " .. SAVE .. " automaticamente.")
+        or "writefile/readfile indisponíveis: ajustes e configs não serão salvos.")
+    local unloadBtn = button(pgSet, "Desinjetar (remove todas as funções)", RD, function() end)
+
+    ------------------------------------------------ atalhos de teclado e mouse
+    local function inputName(i)
+        if i.UserInputType == Enum.UserInputType.Keyboard then return i.KeyCode.Name end
+        local n = i.UserInputType.Name
+        if MOUSE_BINDS[n] then return n end
+        return nil
+    end
+    local function onOff(v) return v and "ligado" or "desligado" end
+
+    track(UIS.InputBegan:Connect(function(i, gp)
+        local n = inputName(i)
+        if not n then return end
+        if listening then
+            local L = listening
+            listening = nil
+            if i.UserInputType == Enum.UserInputType.Keyboard and n == "Escape" then
+                L.cancel()
+            elseif i.UserInputType == Enum.UserInputType.Keyboard and (n == "Backspace" or n == "Delete") then
+                L.apply("None")
+            else
+                L.apply(n)
+            end
+            return
+        end
+        if gp or UIS:GetFocusedTextBox() then return end
+        if n == settings.menuKey then setMenuVisible(not menuOpen)
+        elseif n == settings.keyReach then ui.reach.set(not cfg.reachOn) toast("Ball Reach " .. onOff(cfg.reachOn))
+        elseif n == settings.keyCharge then ui.charge.set(not cfg.chargeOn) toast("Charge Speed " .. onOff(cfg.chargeOn))
+        elseif n == settings.keyAuto then ui.auto.set(not cfg.autoOn) toast("Auto-Click " .. onOff(cfg.autoOn))
+        elseif n == settings.keyAir then ui.air.set(not cfg.airOn) toast("Air Helper " .. onOff(cfg.airOn))
+        elseif n == settings.keyBurst then startBurst() toast("Burst ativo: " .. cfg.burstSize .. " por " .. cfg.burstTime .. "s")
+        end
+    end))
+
+    mainUI.ui = ui
+    selectTab("Combate")
+    setMenuVisible(true)
+    curConns = conns
+    return unloadBtn, logout
+end
+
+------------------------------------------------------------------ unload
+local function unload()
+    if not alive then return end
+    teardownMain()
+    alive = false
+    disconnectAll(conns)
+    pcall(function() sg:Destroy() end)
+    if ENV.__GotiHubUnload == unload then ENV.__GotiHubUnload = nil end
+end
+ENV.__GotiHubUnload = unload
+
+local function enterMain()
+    local unloadBtn, logout = buildMain()
+    curConns = mainConns
+    track(unloadBtn.MouseButton1Click:Connect(unload))
+    track(logout.MouseButton1Click:Connect(unload))
+    curConns = conns
+end
+
+-- reconstrói o menu depois de carregar config ou restaurar; applyFn muda cfg/settings e devolve o que ligar
+rebuildMain = function(applyFn, msg)
+    teardownMain()
+    local want = applyFn() or {}
+    setAccent(Color3.fromRGB(settings.accent[1], settings.accent[2], settings.accent[3]))
+    enterMain()
+    if mainUI and mainUI.ui then
+        if want.reachOn then mainUI.ui.reach.set(true) end
+        if want.autoOn then mainUI.ui.auto.set(true) end
+        if want.airOn then mainUI.ui.air.set(true) end
+        if want.chargeOn then mainUI.ui.charge.set(true) end
+    end
+    if msg then toast(msg) end
+end
+
+local startupSpinDone = false
+local function startupSpin()
+    if startupSpinDone then return end
+    startupSpinDone = true
+    task.spawn(function()
+        local char = lp.Character or lp.CharacterAdded:Wait()
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then
+            pcall(function() root = char:WaitForChild("HumanoidRootPart", 5) end)
+        end
+        if not root then return end
+        local oldAuto = hum and hum.AutoRotate
+        if hum then pcall(function() hum.AutoRotate = false end) end
+        local startT = tick()
+        while alive and root.Parent and tick() - startT < 3 do
+            local elapsed = tick() - startT
+            local yaw = math.rad(elapsed * 360) -- uma volta por segundo, 4x mais devagar
+            root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
+            RS.RenderStepped:Wait()
+        end
+        if hum and hum.Parent and oldAuto ~= nil then
+            pcall(function() hum.AutoRotate = oldAuto end)
+        end
+    end)
+end
+
+------------------------------------------------------------------ início direto, sem login
+startupSpin()
+enterMain()
