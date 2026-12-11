@@ -1,5 +1,5 @@
         -- Goti Hub v1.8: colisão da bola usando o método do HitboxPro antigo (clone ancorado sem solda).
---[[ Goti Hub | made by: ZezéBrito, Lelowetl | base: HitboxPro v8
+--[[ Goti Hub | made by: ZezéBrito,  | base: HitboxPro v8
   Login com abas Entrar / Criar conta. Criar conta exige uma key gerada por tools/gen_keys.py:
   a key é assinada (HMAC-SHA256), vale uma vez e define quanto tempo a conta dura.
   Configs salvas por nome, restaurar padrão, ícone próprio.
@@ -18,7 +18,7 @@ local Lighting = game:GetService("Lighting")
 local lp = Players.LocalPlayer
 
 local HUB_NAME = "Goti Hub"
-local HUB_CREDITS = "made by: ZezéBrito, Lelowetl"
+local HUB_CREDITS = "made by: ZezéBrito, "
 local HUB_ICON = "rbxassetid://83684308727341" -- Texture ID (imagem); o 121241102468955 era o ID do decal
 
 -- reinjeção: desinjeta a instância anterior (v8 ou Goti Hub) antes de subir esta
